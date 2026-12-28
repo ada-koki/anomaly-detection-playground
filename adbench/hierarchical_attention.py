@@ -69,71 +69,105 @@ def _windows(grid: tuple[int, int], config: HierarchicalConfig) -> Any:
             )
 
 
+@dataclass(frozen=True)
+class _WindowBatch:
+    """同じ形の窓をまとめた参照表（添字は prefix + 格子 + 代表トークンの連番）。"""
+
+    query_rows: Any  # (窓数, 窓内パッチ数)
+    context_rows: Any  # (窓数, 参照トークン数)
+    bias: Any  # (窓数, 1, 1, 参照トークン数)
+
+
+def build_plan(
+    grid: tuple[int, int],
+    prefix: int,
+    config: HierarchicalConfig,
+    max_windows: int = 16,
+) -> list[_WindowBatch]:
+    """格子の形だけで決まる参照表を作る。"""
+    import torch
+
+    height, width = grid
+    stride = config.stride
+    rows, cols = _cells(height, stride), _cells(width, stride)
+    patch_ids = prefix + torch.arange(height * width).reshape(height, width)
+    cell_ids = prefix + height * width + torch.arange(rows * cols).reshape(rows, cols)
+    row_sizes = torch.full((rows,), float(stride))
+    row_sizes[-1] = height - stride * (rows - 1)
+    col_sizes = torch.full((cols,), float(stride))
+    col_sizes[-1] = width - stride * (cols - 1)
+    log_sizes = (row_sizes[:, None] * col_sizes[None, :]).log()
+
+    groups: dict[tuple[int, int], list[tuple[Any, Any, Any]]] = {}
+    for y0, y1, x0, x1, ly0, ly1, lx0, lx1 in _windows(grid, config):
+        far = torch.ones((rows, cols), dtype=torch.bool)
+        far[ly0 // stride : _cells(ly1, stride), lx0 // stride : _cells(lx1, stride)] = False
+        query = patch_ids[y0:y1, x0:x1].reshape(-1)
+        near = patch_ids[ly0:ly1, lx0:lx1].reshape(-1)
+        context = torch.cat((torch.arange(prefix), near, cell_ids[far]))
+        bias = torch.cat((torch.zeros(prefix + near.numel()), log_sizes[far]))
+        groups.setdefault((query.numel(), context.numel()), []).append((query, context, bias))
+
+    plan = []
+    for items in groups.values():
+        for start in range(0, len(items), max_windows):
+            query, context, bias = (
+                torch.stack(part) for part in zip(*items[start : start + max_windows])
+            )
+            plan.append(_WindowBatch(query, context, bias[:, None, None, :]))
+    return plan
+
+
 def hierarchical_attention(
     query: Any,
     key: Any,
     value: Any,
-    grid: tuple[int, int],
+    key_far: Any,
+    value_far: Any,
     prefix: int,
-    config: HierarchicalConfig,
+    plan: list[_WindowBatch],
 ) -> Any:
-    """``(B, heads, prefix + H*W, d)`` の q / k / v から Attention 出力を計算する。"""
+    """1画像分の Attention 出力を計算する。
+
+    Args:
+        query: ``(N, heads, d)``。N は prefix + 格子のパッチ数。
+        key: ``(N, heads, d)``。
+        value: ``(N, heads, d)``。
+        key_far: 代表トークンの key ``(M, heads, d)``。
+        value_far: 代表トークンの value ``(M, heads, d)``。
+        prefix: CLS / register トークン数。
+        plan: ``build_plan`` の結果。
+
+    Returns:
+        ``(N, heads, d)``。
+    """
     import torch
     from torch.nn import functional as F  # noqa: N812
 
-    batch, heads, tokens, dim = query.shape
-    height, width = grid
-    if tokens != prefix + height * width:
-        raise ValueError("トークン数が prefix + H*W と一致しません")
-    stride = config.stride
+    heads, dim = query.shape[1:]
+    context_key = torch.cat((key, key_far))
+    context_value = torch.cat((value, value_far))
 
-    def to_grid(tensor: Any) -> Any:
-        return tensor[:, :, prefix:].reshape(batch, heads, height, width, dim)
+    def take(table: Any, ids: Any) -> Any:
+        rows = table.index_select(0, ids.reshape(-1))
+        return rows.reshape(*ids.shape, heads, dim).transpose(1, 2)
 
-    def pool(tensor: Any) -> Any:
-        flat = tensor.permute(0, 1, 4, 2, 3).reshape(batch, heads * dim, height, width)
-        pooled = F.avg_pool2d(flat, stride, stride, ceil_mode=True, count_include_pad=False)
-        return pooled.reshape(batch, heads, dim, *pooled.shape[-2:]).permute(0, 1, 3, 4, 2)
-
-    q_grid, k_grid, v_grid = to_grid(query), to_grid(key), to_grid(value)
-    k_far, v_far = pool(k_grid), pool(v_grid)
-    rows, cols = k_far.shape[2:4]
-    row_sizes = torch.full((rows,), stride, device=query.device)
-    row_sizes[-1] = height - stride * (rows - 1)
-    col_sizes = torch.full((cols,), stride, device=query.device)
-    col_sizes[-1] = width - stride * (cols - 1)
-    log_sizes = (row_sizes[:, None] * col_sizes[None, :]).to(query.dtype).log()
-
-    out = torch.empty_like(q_grid)
-    for y0, y1, x0, x1, ly0, ly1, lx0, lx1 in _windows(grid, config):
-        far = torch.ones((rows, cols), dtype=torch.bool, device=query.device)
-        far[ly0 // stride : _cells(ly1, stride), lx0 // stride : _cells(lx1, stride)] = False
-        near = (ly1 - ly0) * (lx1 - lx0)
-
-        def gather(full: Any, fine: Any, coarse: Any) -> Any:
-            return torch.cat(
-                (
-                    full[:, :, :prefix],
-                    fine[:, :, ly0:ly1, lx0:lx1].reshape(batch, heads, near, dim),
-                    coarse[:, :, far],
-                ),
-                dim=2,
-            )
-
-        bias = torch.cat((log_sizes.new_zeros(prefix + near), log_sizes[far]))
+    out = torch.empty_like(query)
+    for batch in plan:
+        bias = batch.bias.to(query.dtype)
         result = F.scaled_dot_product_attention(
-            q_grid[:, :, y0:y1, x0:x1].reshape(batch, heads, -1, dim),
-            gather(key, k_grid, k_far),
-            gather(value, v_grid, v_far),
-            attn_mask=bias.expand((y1 - y0) * (x1 - x0), -1),
+            take(query, batch.query_rows),
+            take(context_key, batch.context_rows),
+            take(context_value, batch.context_rows),
+            attn_mask=bias.expand(-1, -1, batch.query_rows.shape[1], -1),
         )
-        out[:, :, y0:y1, x0:x1] = result.reshape(batch, heads, y1 - y0, x1 - x0, dim)
-
-    patches = out.reshape(batch, heads, height * width, dim)
-    if not prefix:
-        return patches
-    head = F.scaled_dot_product_attention(query[:, :, :prefix], key, value)
-    return torch.cat((head, patches), dim=2)
+        out[batch.query_rows.reshape(-1)] = result.transpose(1, 2).reshape(-1, heads, dim)
+    if prefix:
+        head = F.scaled_dot_product_attention(
+            query[:prefix].transpose(0, 1), key.transpose(0, 1), value.transpose(0, 1)
+        )
+        out[:prefix] = head.transpose(0, 1)
+    return out
 
 
 def apply_hierarchical_attention(vit: Any, config: HierarchicalConfig) -> Any:
@@ -142,7 +176,9 @@ def apply_hierarchical_attention(vit: Any, config: HierarchicalConfig) -> Any:
     格子の形は patch_embed への入力サイズから毎回求める。局所領域が格子全体を
     覆う小さい入力では、元の Attention と同じ結果になる。
     """
+    import torch
     from timm.layers.attention import Attention
+    from torch.nn import functional as F  # noqa: N812
 
     for block in vit.blocks:
         if type(block.attn) is not Attention:
@@ -150,26 +186,57 @@ def apply_hierarchical_attention(vit: Any, config: HierarchicalConfig) -> Any:
                 f"{type(block.attn).__name__} には未対応です（timm の Attention のみ対応）"
             )
 
-    state: dict[str, tuple[int, int]] = {}
+    state: dict[str, Any] = {}
     patch_h, patch_w = vit.patch_embed.patch_size
-
-    def remember_grid(_module: Any, inputs: Any) -> None:
-        height, width = inputs[0].shape[-2:]
-        state["grid"] = (height // patch_h, width // patch_w)
-
-    vit.patch_embed.register_forward_pre_hook(remember_grid)
     prefix = vit.num_prefix_tokens
 
+    def prepare(_module: Any, inputs: Any) -> None:
+        height, width = inputs[0].shape[-2:]
+        grid = (height // patch_h, width // patch_w)
+        if state.get("grid") == grid and state["device"] == inputs[0].device:
+            return
+        device = inputs[0].device
+        state["plan"] = [
+            _WindowBatch(
+                item.query_rows.to(device), item.context_rows.to(device), item.bias.to(device)
+            )
+            for item in build_plan(grid, prefix, config)
+        ]
+        state["grid"], state["device"] = grid, device
+
+    vit.patch_embed.register_forward_pre_hook(prepare)
+
     def make_forward(attn: Any) -> Any:
+        def project(x: Any) -> Any:
+            qkv = attn.qkv(x).reshape(-1, 3, attn.num_heads, attn.head_dim)
+            query, key, value = qkv.unbind(1)
+            return attn.q_norm(query), attn.k_norm(key), value
+
         def forward(x: Any, attn_mask: Any = None, is_causal: bool = False) -> Any:
             if attn_mask is not None or is_causal:
                 raise ValueError("階層 Attention は attn_mask / is_causal に未対応です")
-            batch, tokens, _ = x.shape
-            qkv = attn.qkv(x).reshape(batch, tokens, 3, attn.num_heads, attn.head_dim)
-            query, key, value = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-            query, key = attn.q_norm(query), attn.k_norm(key)
-            out = hierarchical_attention(query, key, value, state["grid"], prefix, config)
-            out = out.transpose(1, 2).reshape(batch, tokens, attn.attn_dim)
+            batch, tokens, channels = x.shape
+            height, width = state["grid"]
+            # key / value は x の線形変換なので、x を平均してから変換すれば
+            # key / value の平均と一致する（q_norm / k_norm が無い場合）。
+            patches = x[:, prefix:].reshape(batch, height, width, channels)
+            pooled = F.avg_pool2d(
+                patches.permute(0, 3, 1, 2),
+                config.stride,
+                config.stride,
+                ceil_mode=True,
+                count_include_pad=False,
+            ).permute(0, 2, 3, 1)
+            outputs = []
+            for image, cells in zip(x, pooled):
+                query, key, value = project(image)
+                _, key_far, value_far = project(cells.reshape(-1, channels))
+                outputs.append(
+                    hierarchical_attention(
+                        query, key, value, key_far, value_far, prefix, state["plan"]
+                    )
+                )
+            out = torch.stack(outputs).reshape(batch, tokens, attn.attn_dim)
             return attn.proj_drop(attn.proj(attn.norm(out)))
 
         return forward

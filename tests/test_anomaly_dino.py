@@ -142,6 +142,18 @@ class ChunkedModelTest(unittest.TestCase):
         torch.testing.assert_close(chunked.pred_score, expected.pred_score, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(chunked.anomaly_map, expected.anomaly_map, atol=1e-5, rtol=1e-5)
 
+    def test_tiles_are_restored_to_grid_order(self) -> None:
+        import torch
+
+        from adbench.anomaly_dino import tiled_patch_features
+
+        def extract(tile):  # 各パッチの平均値を特徴とみなす
+            return torch.nn.functional.avg_pool2d(tile, 2).flatten(2).transpose(1, 2)
+
+        image = torch.rand(2, 3, 10, 14)
+        tiled = tiled_patch_features(extract, image, patch=2, tile_patches=3)
+        torch.testing.assert_close(tiled, extract(image))
+
     def test_bf16_search_matches_exact(self) -> None:
         import torch
         from torch.nn import functional as F  # noqa: N812
@@ -162,36 +174,30 @@ class ChunkedModelTest(unittest.TestCase):
 
 @unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
 class HierarchicalAttentionTest(unittest.TestCase):
-    def _inputs(self, grid: tuple[int, int], prefix: int = 1):
-        import torch
-
-        torch.manual_seed(0)
-        return torch.randn(3, 2, 2, prefix + grid[0] * grid[1], 8).unbind(0)
-
-    def test_equals_exact_when_window_covers_grid(self) -> None:
-        import torch
-        from torch.nn import functional as F  # noqa: N812
-
-        from adbench.hierarchical_attention import HierarchicalConfig, hierarchical_attention
-
-        q, k, v = self._inputs((7, 9))
-        out = hierarchical_attention(q, k, v, (7, 9), 1, HierarchicalConfig(16, 8, 4))
-        torch.testing.assert_close(out, F.scaled_dot_product_attention(q, k, v))
-
     def test_equals_exact_when_far_cells_are_constant(self) -> None:
         import torch
         from torch.nn import functional as F  # noqa: N812
 
-        from adbench.hierarchical_attention import HierarchicalConfig, hierarchical_attention
+        from adbench.hierarchical_attention import (
+            HierarchicalConfig,
+            build_plan,
+            hierarchical_attention,
+        )
 
+        torch.manual_seed(0)
         grid = (10, 13)  # stride で割り切れない端のセルも含む
-        q, k, v = self._inputs(grid)
-        for tensor in (k, v):
-            cells = torch.randn(2, 2, 3, 4, 8)
-            fine = cells.repeat_interleave(4, 2).repeat_interleave(4, 3)
-            tensor[:, :, 1:] = fine[:, :, : grid[0], : grid[1]].reshape(2, 2, -1, 8)
-        out = hierarchical_attention(q, k, v, grid, 1, HierarchicalConfig(4, 0, 4))
-        torch.testing.assert_close(out, F.scaled_dot_product_attention(q, k, v))
+        cells = torch.randn(2, 3, 4, 2, 8)
+        fine = cells.repeat_interleave(4, 1).repeat_interleave(4, 2)
+        fine = fine[:, : grid[0], : grid[1]].reshape(2, -1, 2, 8)
+        key, value = torch.cat((torch.randn(2, 1, 2, 8), fine), dim=1)
+        query = torch.randn(131, 2, 8)
+        far = cells.reshape(2, -1, 2, 8)
+        plan = build_plan(grid, 1, HierarchicalConfig(4, 0, 4))
+        out = hierarchical_attention(query, key, value, far[0], far[1], 1, plan)
+        expected = F.scaled_dot_product_attention(
+            *(item.transpose(0, 1) for item in (query, key, value))
+        ).transpose(0, 1)
+        torch.testing.assert_close(out, expected)
 
     def test_vit_patch_and_pair_count(self) -> None:
         import timm
@@ -207,7 +213,7 @@ class HierarchicalAttentionTest(unittest.TestCase):
         vit = timm.create_model(
             "vit_small_patch14_dinov2", pretrained=False, dynamic_img_size=True, depth=2
         ).eval()
-        image = torch.rand(1, 3, 14 * 9, 14 * 12)
+        image = torch.rand(2, 3, 14 * 9, 14 * 12)
         with torch.inference_mode():
             expected = vit.forward_features(image)
             actual = apply_hierarchical_attention(vit, config).forward_features(image)

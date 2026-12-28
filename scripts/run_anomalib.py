@@ -345,6 +345,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--dino-tile-patches",
+        type=int,
+        default=None,
+        help="AnomalyDINO の特徴抽出を、このパッチ数四方のタイルに分割して行う（例: 37 = 518px）",
+    )
+    parser.add_argument(
         "--raw-metrics-only",
         action="store_true",
         help=(
@@ -638,7 +644,18 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 HierarchicalConfig(*args.dino_hierarchical_attention)
             except ValueError as error:
                 parser.error(f"--dino-hierarchical-attention が不正です: {error}")
-    elif args.dino_bf16 or args.dino_bank_ratio != 1 or args.dino_hierarchical_attention:
+            if args.dino_tile_patches is not None:
+                parser.error(
+                    "--dino-hierarchical-attention と --dino-tile-patches は併用できません"
+                )
+        if args.dino_tile_patches is not None and args.dino_tile_patches < 1:
+            parser.error("--dino-tile-patches には1以上を指定してください")
+    elif (
+        args.dino_bf16
+        or args.dino_bank_ratio != 1
+        or args.dino_hierarchical_attention
+        or args.dino_tile_patches is not None
+    ):
         parser.error("--dino-* は AnomalyDINO でのみ指定できます")
 
     if args.raw_metrics_only:
@@ -885,6 +902,7 @@ def _create_model(args: argparse.Namespace) -> Any:
             masking=args.masking,
             bf16=args.dino_bf16,
             bank_ratio=args.dino_bank_ratio,
+            tile_patches=args.dino_tile_patches,
             attention=(
                 HierarchicalConfig(*args.dino_hierarchical_attention)
                 if args.dino_hierarchical_attention
@@ -1629,6 +1647,7 @@ def _run_stages(
                 "bf16": args.dino_bf16,
                 "bank_ratio": args.dino_bank_ratio,
                 "hierarchical_attention": args.dino_hierarchical_attention,
+                "tile_patches": args.dino_tile_patches,
             }
 
         # 学習直後の実デバイスを観測する（意図しないフォールバック検知）。

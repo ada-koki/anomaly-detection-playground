@@ -11,6 +11,7 @@ torch / anomalib は関数内で遅延 import する。
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from .hierarchical_attention import HierarchicalConfig, apply_hierarchical_attention
@@ -59,6 +60,29 @@ def nearest_cosine_distances(
     return (1.0 - best).clamp(min=0.0, max=2.0).mean(dim=1)
 
 
+def tiled_patch_features(
+    extract: Callable[[Any], Any], images: Any, patch: int, tile_patches: int
+) -> Any:
+    """画像を重なりなしのタイルに分けて特徴を抽出し、元の格子順に並べ直す。
+
+    タイルは最大 ``tile_patches`` 四方のパッチで、端は小さくなる。タイルをまたぐ
+    文脈は参照されない。位置埋め込みはタイルごとに補間される。
+    """
+    import torch
+
+    batch, _, height, width = images.shape
+    side = patch * tile_patches
+    rows = []
+    for top in range(0, height, side):
+        columns = []
+        for left in range(0, width, side):
+            tile = images[:, :, top : top + side, left : left + side]
+            grid_h, grid_w = tile.shape[2] // patch, tile.shape[3] // patch
+            columns.append(extract(tile).reshape(batch, grid_h, grid_w, -1))
+        rows.append(torch.cat(columns, dim=2))
+    return torch.cat(rows, dim=1).flatten(1, 2)
+
+
 def nearest_cosine_distances_bf16(
     features: Any,
     memory_bank: Any,
@@ -98,6 +122,7 @@ def make_anomaly_dino(
     bf16: bool = False,
     bank_ratio: float = 1.0,
     attention: HierarchicalConfig | None = None,
+    tile_patches: int | None = None,
 ) -> Any:
     """最近傍探索を分割した ``AnomalyDINO`` を返す。
 
@@ -112,6 +137,7 @@ def make_anomaly_dino(
         bf16: 特徴抽出と近傍候補の絞り込みを bfloat16 で行う。
         bank_ratio: メモリバンクを無作為に間引いて残す割合（1.0 で間引かない）。
         attention: 階層 Attention の設定。None なら元の Attention。
+        tile_patches: 指定すると、この枚数四方のパッチごとに分割して特徴を抽出する。
     """
     if not 0 < bank_ratio <= 1:
         raise ValueError("bank_ratio には0より大きく1以下の値を指定してください")
@@ -129,7 +155,13 @@ def make_anomaly_dino(
 
         def extract_features(self, image_tensor: Any) -> Any:
             with torch.autocast(image_tensor.device.type, torch.bfloat16, enabled=bf16):
-                features = super().extract_features(image_tensor)
+                extract = super().extract_features
+                if tile_patches is None:
+                    features = extract(image_tensor)
+                else:
+                    features = tiled_patch_features(
+                        extract, image_tensor, self.patch_size, tile_patches
+                    )
             return features.float()
 
         def fit(self) -> None:
