@@ -21,6 +21,7 @@ PATCH = 14
 GLOBAL_GRID = (32, 32)
 OUT_BLOCKS = (9, 11)
 MAX_CANDIDATES = 40_000
+PRIOR_PATCHES = 20
 CALIBRATION_GRID = (80, 80)
 
 
@@ -244,6 +245,29 @@ def k_center(features: Any, count: int, seed: int = 0) -> Any:
     return features[chosen]
 
 
+def usual_distance(distance: Any, index: Any, bank_size: int) -> tuple[Any, Any]:
+    """見本 1 点ごとに、良品のパッチが普段どれだけ離れているか（平均, 標準偏差）を求める。
+
+    もともとばらつきの大きい見た目（印字や反射など）に近いパッチを、異常と間違えにくく
+    するために使う。該当するパッチが少ない見本は、全体の値へ寄せる。
+
+    Args:
+        distance: 見本に使っていない良品の距離 ``(ブロック, パッチ)``。
+        index: 最も近い見本の番号。形は ``distance`` と同じ。
+    """
+    import numpy as np
+
+    means, stds = [], []
+    for values, nearest in zip(distance.astype(np.float64), index, strict=True):
+        count = np.bincount(nearest, minlength=bank_size) + PRIOR_PATCHES
+        total = np.bincount(nearest, values, bank_size) + PRIOR_PATCHES * values.mean()
+        mean = total / count
+        squared = np.bincount(nearest, (values - mean[nearest]) ** 2, bank_size)
+        means.append(mean)
+        stds.append(np.sqrt((squared + PRIOR_PATCHES * values.var()) / count))
+    return np.stack(means).astype(np.float32), np.stack(stds).astype(np.float32)
+
+
 @dataclass
 class PyramidDetector:
     """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。"""
@@ -294,7 +318,7 @@ class PyramidDetector:
         }
 
     def _build_search(self, bank: Any, patches: int) -> Any:
-        """``1 - max(q・bank)`` を返す小さな OpenVINO モデルを作る。"""
+        """最も近い見本との距離と、その見本の番号を返す小さな OpenVINO モデルを作る。"""
         import numpy as np
         import openvino as ov
         from openvino import opset13 as op
@@ -311,13 +335,14 @@ class PyramidDetector:
 
             left, right = fake(left, limit), fake(right, limit)
         similarity = op.matmul(left, right, False, True)
-        best = op.reduce_max(similarity, op.constant(np.array([2])), False)
-        distance = op.subtract(op.constant(np.float32(1.0)), best)
-        model = ov.Model([distance], [query])
+        best = op.topk(similarity, op.constant(np.int64(1)), 2, "max", "none", "i32")
+        axis = op.constant(np.array([2]))
+        distance = op.subtract(op.constant(np.float32(1.0)), op.squeeze(best.output(0), axis))
+        model = ov.Model([distance, op.squeeze(best.output(1), axis)], [query])
         return self._core.compile_model(model, "CPU", self._config)
 
     def fit(self, images: Sequence[Callable[[], Any]], per_image: int = 1000) -> None:
-        """良品画像から見本を作る。5枚に1枚は、先に標準化の値を決めるために使う。
+        """良品画像から見本を作る。5枚に1枚は見本に使わず、普段の距離を測るために使う。
 
         Args:
             images: 呼ぶと BGR uint8 画像を返す関数の列（2枚以上）。
@@ -329,47 +354,27 @@ class PyramidDetector:
             raise ValueError("良品画像は2枚以上必要です")
         rng = np.random.default_rng(0)
         candidates: dict[str, list[Any]] = {}
-
-        def sample(features: dict[str, Any]) -> None:
-            for name, value in features.items():
+        for number, load in enumerate(images):
+            if number % 5 == 1:
+                continue
+            for name, value in self._training_features(load(), rng).items():
                 rows = rng.permutation(value.shape[1])[:per_image]
                 candidates.setdefault(name, []).append(value[:, rows].copy())
-
-        def build_banks() -> None:
-            for name, parts in candidates.items():
-                merged = np.concatenate(parts, axis=1)
-                keep = rng.permutation(merged.shape[1])[:MAX_CANDIDATES]
-                merged = merged[:, keep]
-                bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
-                self._search[name] = self._build_search(bank, self._query_patches(name))
-
-        for number, load in enumerate(images):
-            if number % 5 != 1:
-                sample(self._training_features(load(), rng))
-        build_banks()
-        distances: dict[str, list[Any]] = {name: [] for name in candidates}
+        for name, parts in candidates.items():
+            merged = np.concatenate(parts, axis=1)
+            merged = merged[:, rng.permutation(merged.shape[1])[:MAX_CANDIDATES]]
+            bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
+            self._search[name] = self._build_search(bank, self._query_patches(name))
+        nearest: dict[str, list[Any]] = {name: [] for name in candidates}
         for load in images[1::5]:
-            features = self._training_features(load(), rng)
-            for name, value in features.items():
-                distances[name].append(self._all_distances(name, value))
-            sample(features)
-        for name, values in distances.items():
-            stacked = np.stack(values)
-            self._stats[name] = (
-                stacked.mean(axis=(0, 2), keepdims=True)[0],
-                stacked.std(axis=(0, 2), keepdims=True)[0],
-            )
-        # 標準化の値が決まったら、取り分けた画像も見本に加える。
-        build_banks()
-
-    def _all_distances(self, name: str, features: Any) -> Any:
-        """検索モデルの入力の長さごとに区切って、全パッチの距離を求める。"""
-        import numpy as np
-
-        size = self._query_patches(name)
-        starts = range(0, features.shape[1], size)
-        parts = [self._search[name](features[:, i : i + size])[0].copy() for i in starts]
-        return np.concatenate(parts, axis=1)
+            for name, value in self._training_features(load(), rng).items():
+                size = self._query_patches(name)
+                for start in range(0, value.shape[1], size):
+                    found = self._search[name](value[:, start : start + size])
+                    nearest[name].append((found[0].copy(), found[1].copy()))
+        for name, parts in nearest.items():
+            distance, index = (np.concatenate(part, axis=1) for part in zip(*parts, strict=True))
+            self._stats[name] = usual_distance(distance, index, self.bank_size)
 
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
@@ -377,13 +382,19 @@ class PyramidDetector:
     def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
         return self.features(image)
 
+    def _score(self, name: str, features: Any) -> Any:
+        """各パッチが普段の良品からどれだけ離れているかを、ブロック間で平均して返す。"""
+        import numpy as np
+
+        def run() -> Any:
+            distance, index = self._search[name](features).values()
+            mean, std = (np.take_along_axis(part, index, axis=1) for part in self._stats[name])
+            return ((distance - mean) / std).mean(axis=0).astype(np.float32)
+
+        return self._timed(f"search_{name}", run)
+
     def _distances(self, image: Any) -> dict[str, Any]:
-        return {
-            name: self._timed(
-                f"search_{name}", lambda name=name, value=value: self._search[name](value)[0]
-            ).copy()
-            for name, value in self.features(image).items()
-        }
+        return {name: self._score(name, value) for name, value in self.features(image).items()}
 
     def predict(self, image: Any) -> tuple[float, Any]:
         """``(画像スコア, パッチ格子の異常マップ)`` を返す。"""
@@ -404,15 +415,8 @@ class PyramidDetector:
 
         return self._timed("fuse", fuse)
 
-    def _normalised(self, name: str, distance: Any) -> Any:
-        """良品の平均と標準偏差でそろえ、ブロック間で平均する。"""
-        import numpy as np
-
-        mean, std = self._stats[name]
-        return ((distance - mean) / std).mean(axis=0).astype(np.float32)
-
-    def _to_map(self, name: str, distance: Any) -> Any:
-        return self._normalised(name, distance).reshape(self.grids[name])
+    def _to_map(self, name: str, score: Any) -> Any:
+        return score.reshape(self.grids[name])
 
 
 @dataclass
@@ -472,21 +476,18 @@ class StagedDetector(PyramidDetector):
 
     def _distances(self, image: Any) -> dict[str, Any]:
         early, state, cls, whole = self._early(image)
-        near = self._timed("search_early", lambda: self._search["early"](early)[0])
-        result = self._normalised("early", near).reshape(self.windows, self.own)
+        result = self._score("early", early).reshape(self.windows, self.own)
         features, chosen = self._timed(
             "late", lambda: self._late(state, cls, self.select(result))
         )
-        late = self._timed("search_late", lambda: self._search["late"](features)[0])
-        result[chosen] = self._normalised("late", late).reshape(self.chosen, self.own)
-        whole = self._timed("search_global", lambda: self._search["global"](whole)[0])
-        return {"fine": result, "global": whole.copy()}
+        result[chosen] = self._score("late", features).reshape(self.chosen, self.own)
+        return {"fine": result, "global": self._score("global", whole)}
 
-    def _to_map(self, name: str, distance: Any) -> Any:
+    def _to_map(self, name: str, score: Any) -> Any:
         if name != "fine":
-            return super()._to_map(name, distance)
+            return super()._to_map(name, score)
         rows, cols = self.grids["fine"]
-        return from_windows(distance, rows, cols)
+        return from_windows(score, rows, cols)
 
 
 def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int = 4) -> Any:

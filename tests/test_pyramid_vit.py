@@ -227,6 +227,20 @@ class PyramidOpenvinoTest(unittest.TestCase):
                 ov.save_model(model, f"{folder}/{name}_f32.xml")
             self._check_detector(folder)
 
+    def test_usual_distance_is_learned_per_reference(self) -> None:
+        import numpy as np
+
+        from adbench.pyramid_openvino import usual_distance
+
+        rng = np.random.default_rng(0)
+        index = np.repeat([[0, 1]], 5000, axis=1).reshape(1, -1)
+        distance = np.where(index == 0, 0.1, 0.4) + rng.normal(scale=0.01, size=index.shape)
+        mean, std = usual_distance(distance, index, 3)
+        np.testing.assert_allclose(mean[0], [0.1, 0.4, 0.25], atol=0.01)
+        # 良品が 1 つも来なかった見本は、全体の値をそのまま使う。
+        self.assertAlmostEqual(float(std[0, 2]), float(distance.std()), places=4)
+        self.assertLess(std[0, 0], std[0, 2])
+
     def test_k_center_keeps_rare_samples(self) -> None:
         import numpy as np
 
