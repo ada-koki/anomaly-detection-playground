@@ -29,6 +29,7 @@ from .defect_size import (
     is_finite_number,
     mask_stats,
 )
+from .paper_metrics import pixel_metrics, ranking_metrics
 from .preprocess import apply_pre_processor, describe_preprocess
 
 # 256px×100枚相当の画素数。メモリ見積りの目安として notes に記録する。
@@ -242,6 +243,10 @@ def _finite_float_or_none(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _round_or_none(value: float | None) -> float | None:
+    return None if value is None else round(float(value), 6)
+
+
 def _build_per_image_record(
     *,
     image_path: str,
@@ -360,6 +365,7 @@ def evaluate_raw_score_metrics(
     map_tensors: list[Any] = []
     mask_chunks: list[Any] = []
     map_size: tuple[int, int] | None = None
+    map_sizes_vary = False
     per_image_records: list[PerImageRecord] = []
     mask_vanished = 0
 
@@ -389,10 +395,8 @@ def evaluate_raw_score_metrics(
             if map_size is None:
                 map_size = (height, width)
             elif map_size != (height, width):
-                raise RuntimeError(
-                    "anomaly_map の空間サイズが画像ごとに異なります: "
-                    f"{map_size} と {(height, width)}"
-                )
+                # 縦横比を保つ条件では画像ごとに異なり得る。画素は連結するため計算に影響しない。
+                map_sizes_vary = True
 
             mask_path = _text_or_none(record.get("mask_path"))
             mask_stats_value: dict[str, Any] | None = None
@@ -424,7 +428,7 @@ def evaluate_raw_score_metrics(
 
             # inference_mode 内では .numpy() が使えないため、テンソルのまま溜める。
             map_tensors.append(anomaly_map.reshape(-1))
-            mask_chunks.append(mask.reshape(-1))
+            mask_chunks.append(mask)
 
     if map_tensors:
         maps_tensor = torch.cat(map_tensors)
@@ -433,13 +437,18 @@ def evaluate_raw_score_metrics(
     else:
         maps = np.zeros((0,), dtype=np.float32)
     masks = (
-        np.concatenate(mask_chunks) if mask_chunks else np.zeros((0,), dtype=np.uint8)
+        np.concatenate([chunk.reshape(-1) for chunk in mask_chunks])
+        if mask_chunks
+        else np.zeros((0,), dtype=np.uint8)
     )
-    del map_tensors, mask_chunks
+    del map_tensors
 
     pixel_count = int(maps.size)
     image_auroc = binary_auroc_from_values(image_scores, image_labels)
     pixel_auroc = pixel_auroc_from_arrays(maps, masks)
+    image_ranking = ranking_metrics(image_scores, image_labels)
+    pixel_ranking = pixel_metrics(maps, mask_chunks)
+    del mask_chunks
     tied_image_scores = count_tied_scores(image_scores)
     nan_scores = sum(1 for score in image_scores if math.isnan(score))
     finite_scores = [score for score in image_scores if not math.isnan(score)]
@@ -490,6 +499,13 @@ def evaluate_raw_score_metrics(
     result: dict[str, Any] = {
         "image_AUROC_raw": None if image_auroc is None else round(image_auroc, 6),
         "pixel_AUROC_raw": None if pixel_auroc is None else round(pixel_auroc, 6),
+        # 論文比較用。F1max は test 上の最良閾値での値（運用時の F1 ではない）。
+        "image_AP_raw": _round_or_none(image_ranking["ap"]),
+        "image_F1max_raw": _round_or_none(image_ranking["f1max"]),
+        "pixel_AP_raw": _round_or_none(pixel_ranking["ap"]),
+        "pixel_F1max_raw": _round_or_none(pixel_ranking["f1max"]),
+        "pixel_AUPRO_raw": _round_or_none(pixel_ranking["aupro"]),
+        "defect_region_count": pixel_ranking["region_count"],
         "image_count": len(image_scores),
         "image_positive_count": int(sum(image_labels)),
         "image_negative_count": int(len(image_labels) - sum(image_labels)),
@@ -500,6 +516,7 @@ def evaluate_raw_score_metrics(
         "image_score_min": min(finite_scores) if finite_scores else None,
         "image_score_max": max(finite_scores) if finite_scores else None,
         "anomaly_map_size": list(map_size) if map_size is not None else None,
+        "anomaly_map_size_varies": map_sizes_vary,
         "preprocess": describe_preprocess(pre_processor, "eval_transform"),
         "device": str(torch_device),
         "normalization": "none(post_processor を通さない生スコア)",

@@ -1,0 +1,34 @@
+{
+  "protocol_name": "visa_anomaly_dino_paper",
+  "protocol_version": 1,
+  "dataset": "visa",
+  "val_split_mode": "same_as_test",
+  "val_split_ratio": null,
+  "seed": 42,
+  "image_size": 448,
+  "train_batch_size": 1,
+  "eval_batch_size": 1,
+  "num_workers": 0,
+  "cpu_threads": 0,
+  "models": {
+    "anomaly_dino": {
+      "backbone": "vit_small_patch14_dinov2",
+      "num_neighbors": 1,
+      "keep_aspect": true,
+      "masking_categories": [
+        "candle",
+        "capsules",
+        "cashew",
+        "chewinggum",
+        "fryum",
+        "macaroni1",
+        "macaroni2",
+        "pcb1",
+        "pcb2",
+        "pcb3",
+        "pcb4",
+        "pipe_fryum"
+      ]
+    }
+  }
+}
