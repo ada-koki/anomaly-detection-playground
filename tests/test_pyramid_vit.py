@@ -73,6 +73,33 @@ class PyramidVitTest(unittest.TestCase):
         restored = model.to_grid(model.to_windows(grid))
         self.assertEqual(restored[0, :, 0].tolist(), list(range(32 * 48)))
 
+    def test_staged_model_with_every_window_equals_the_full_model(self) -> None:
+        import torch
+
+        from adbench.pyramid_openvino import from_windows
+        from adbench.pyramid_staged import build_staged_vit, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid, image = (32, 48), torch.rand(1, 3, 448, 672)
+        with torch.no_grad():
+            full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image)
+            early, late = build_staged_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
+            _, state, cls = early(image)
+            order = [torch.from_numpy(part) for part in window_order(range(6), 6)]
+            staged = late(state, cls, *order)
+        for number in range(2):
+            for channel in (0, 5):
+                restored = from_windows(staged[number, ..., channel].numpy(), *grid)
+                expected = full[number, :, channel].reshape(grid).numpy()
+                self.assertLess(abs(restored - expected).max(), 1e-5)
+
+    def test_staged_model_keeps_the_order_of_chosen_windows(self) -> None:
+        from adbench.pyramid_staged import window_order
+
+        chosen, rest, inverse = window_order([4, 1], 6)
+        self.assertEqual(chosen.tolist(), [1, 4])
+        self.assertEqual([[*chosen, *rest][i] for i in inverse], list(range(6)))
+
     def test_rejects_unsupported_input(self) -> None:
         from adbench.pyramid_vit import build_pyramid_vit
 
@@ -108,6 +135,36 @@ class PyramidOpenvinoTest(unittest.TestCase):
         quantized = core.compile_model(moved, "CPU")(image)[0]
         self.assertEqual(exact.shape, (2, 32 * 48, 24))
         self.assertGreater(float((exact * quantized).sum(-1).mean()), 0.98)
+
+    def test_quantization_transfers_for_the_late_stage(self) -> None:
+        import numpy as np
+        import openvino as ov
+        import torch
+
+        from adbench.pyramid_openvino import _convert, _quantize, transfer_quantization
+        from adbench.pyramid_staged import build_staged_vit, window_order
+
+        rng = np.random.default_rng(0)
+
+        def convert(grid: tuple[int, int], keep: int):
+            _, late = build_staged_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
+            order = window_order(rng.permutation(late.windows)[:keep], late.windows)
+
+            def sample():
+                state = rng.normal(size=(late.windows, 256, 24)).astype(np.float32)
+                return (state, state[:1, :1].copy(), *order)
+
+            inputs = tuple(torch.from_numpy(part) for part in sample())
+            return _convert(late, inputs), sample
+
+        (small, small_sample), (large, large_sample) = convert((32, 48), 2), convert((48, 64), 5)
+        quantized = _quantize(small, [small_sample() for _ in range(3)])
+        moved = transfer_quantization(small, quantized, large)
+        core, sample = ov.Core(), large_sample()
+        exact = core.compile_model(large, "CPU")(sample)[0]
+        actual = core.compile_model(moved, "CPU")(sample)[0]
+        self.assertEqual(exact.shape, (2, 5, 256, 24))
+        self.assertGreater(float((exact * actual).sum(-1).mean()), 0.98)
 
     def test_detector_finds_an_obvious_defect(self) -> None:
         import numpy as np

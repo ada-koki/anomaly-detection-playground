@@ -29,8 +29,9 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="OpenVINO モデル（float32 / int8）を作る")
     export.add_argument("--grid", type=int, nargs=2, required=True, metavar=("H", "W"),
                         help="パッチ格子（16 の倍数）。画素数は 14 倍")
-    export.add_argument("--cell", type=int, default=4, choices=(4, 8),
-                        help="隣接窓の集約単位。8 は速く、4 は精度重視")
+    export.add_argument("--keep", type=float, default=0.4,
+                        help="最後まで計算する窓の割合。1 なら全窓")
+    export.add_argument("--split", type=int, default=4, help="窓を選ぶ前に全窓で計算するブロック数")
     export.add_argument("--calibration", required=True, help="校正用の良品画像の glob")
     export.add_argument("--calibration-count", type=int, default=30)
     evaluate = commands.add_parser("eval", help="MVTec 形式のカテゴリで精度を測る")
@@ -55,11 +56,11 @@ def _evaluate(args: argparse.Namespace) -> dict:
     import numpy as np
 
     from adbench.paper_metrics import pixel_metrics, ranking_metrics
-    from adbench.pyramid_openvino import PyramidDetector
+    from adbench.pyramid_openvino import load_detector
     from adbench.raw_eval import binary_auroc_from_values, pixel_auroc_from_arrays
 
     root = args.dataset_root / args.category
-    detector = PyramidDetector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
     train = sorted((root / "train" / "good").glob("*.png"))
     start = time.perf_counter()
     detector.fit([lambda path=path: cv2.imread(str(path)) for path in train])
@@ -112,9 +113,9 @@ def _bench(args: argparse.Namespace) -> dict:
     import cv2
     import numpy as np
 
-    from adbench.pyramid_openvino import PATCH, PyramidDetector
+    from adbench.pyramid_openvino import PATCH, load_detector
 
-    detector = PyramidDetector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
     rows, cols = detector.grids["fine"]
     image = cv2.resize(cv2.imread(str(args.image)), (cols * PATCH, rows * PATCH))
     rng = np.random.default_rng(0)
@@ -159,7 +160,11 @@ def main() -> int:
             raise SystemExit("校正用の画像が見つかりません")
         chosen = random.Random(0).sample(paths, min(args.calibration_count, len(paths)))
         export_models(
-            args.models, tuple(args.grid), [cv2.imread(path) for path in chosen], cell=args.cell
+            args.models,
+            tuple(args.grid),
+            [cv2.imread(path) for path in chosen],
+            keep=args.keep,
+            split=args.split,
         )
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)
