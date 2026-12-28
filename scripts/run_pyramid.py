@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import glob
 import json
 import random
@@ -67,12 +68,13 @@ def _evaluate(args: argparse.Namespace) -> dict:
     fit_seconds = time.perf_counter() - start
 
     size = args.map_size
-    scores, labels, maps, masks = [], [], [], []
+    names, scores, labels, maps, masks = [], [], [], [], []
     for path in sorted((root / "test").glob("*/*.png")):
         kind = path.parent.name
         score, grid_map = detector.predict(cv2.imread(str(path)))
         full = cv2.resize(grid_map, (size, size), interpolation=cv2.INTER_LINEAR)
         maps.append(cv2.GaussianBlur(full, (0, 0), 4.0 * size / 448).reshape(-1))
+        names.append(f"{kind}/{path.name}")
         scores.append(score)
         labels.append(int(kind != "good"))
         if kind == "good":
@@ -104,6 +106,10 @@ def _evaluate(args: argparse.Namespace) -> dict:
         "fit_seconds": round(fit_seconds, 1),
     }
     args.output.mkdir(parents=True, exist_ok=True)
+    with (args.output / f"{args.category}_scores.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["image", "is_defect", "score"])
+        writer.writerows(zip(names, labels, (f"{score:.6f}" for score in scores), strict=True))
     path = args.output / f"{args.category}.json"
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result

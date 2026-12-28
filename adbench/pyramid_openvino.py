@@ -317,7 +317,7 @@ class PyramidDetector:
         return self._core.compile_model(model, "CPU", self._config)
 
     def fit(self, images: Sequence[Callable[[], Any]], per_image: int = 1000) -> None:
-        """良品画像から見本を作る。5枚に1枚は見本に使わず、標準化に使う。
+        """良品画像から見本を作る。5枚に1枚は、先に標準化の値を決めるために使う。
 
         Args:
             images: 呼ぶと BGR uint8 画像を返す関数の列（2枚以上）。
@@ -329,39 +329,53 @@ class PyramidDetector:
             raise ValueError("良品画像は2枚以上必要です")
         rng = np.random.default_rng(0)
         candidates: dict[str, list[Any]] = {}
-        held_out = []
-        for number, load in enumerate(images):
-            if number % 5 == 1:
-                held_out.append(load)
-                continue
-            for name, value in self._training_features(load(), rng).items():
+
+        def sample(features: dict[str, Any]) -> None:
+            for name, value in features.items():
                 rows = rng.permutation(value.shape[1])[:per_image]
                 candidates.setdefault(name, []).append(value[:, rows].copy())
-        for name, parts in candidates.items():
-            merged = np.concatenate(parts, axis=1)
-            keep = rng.permutation(merged.shape[1])[:MAX_CANDIDATES]
-            merged = merged[:, keep]
-            bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
-            self._search[name] = self._build_search(bank, self._query_patches(name))
+
+        def build_banks() -> None:
+            for name, parts in candidates.items():
+                merged = np.concatenate(parts, axis=1)
+                keep = rng.permutation(merged.shape[1])[:MAX_CANDIDATES]
+                merged = merged[:, keep]
+                bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
+                self._search[name] = self._build_search(bank, self._query_patches(name))
+
+        for number, load in enumerate(images):
+            if number % 5 != 1:
+                sample(self._training_features(load(), rng))
+        build_banks()
         distances: dict[str, list[Any]] = {name: [] for name in candidates}
-        for load in held_out:
-            for name, value in self._training_distances(load(), rng).items():
-                distances[name].append(value)
+        for load in images[1::5]:
+            features = self._training_features(load(), rng)
+            for name, value in features.items():
+                distances[name].append(self._all_distances(name, value))
+            sample(features)
         for name, values in distances.items():
             stacked = np.stack(values)
             self._stats[name] = (
                 stacked.mean(axis=(0, 2), keepdims=True)[0],
                 stacked.std(axis=(0, 2), keepdims=True)[0],
             )
+        # 標準化の値が決まったら、取り分けた画像も見本に加える。
+        build_banks()
+
+    def _all_distances(self, name: str, features: Any) -> Any:
+        """検索モデルの入力の長さごとに区切って、全パッチの距離を求める。"""
+        import numpy as np
+
+        size = self._query_patches(name)
+        starts = range(0, features.shape[1], size)
+        parts = [self._search[name](features[:, i : i + size])[0].copy() for i in starts]
+        return np.concatenate(parts, axis=1)
 
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
 
     def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
         return self.features(image)
-
-    def _training_distances(self, image: Any, rng: Any) -> dict[str, Any]:
-        return self._distances(image)
 
     def _distances(self, image: Any) -> dict[str, Any]:
         return {
@@ -438,7 +452,7 @@ class StagedDetector(PyramidDetector):
         features = self._models["late"]([state, cls, *order])[0]
         return features.reshape(features.shape[0], -1, self.dim), order[0]
 
-    def _training_passes(self, image: Any, rng: Any) -> Any:
+    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
         """全窓を一度は選ぶように、後段を何度か計算する。"""
         import numpy as np
 
@@ -447,23 +461,7 @@ class StagedDetector(PyramidDetector):
         passes = math.ceil(self.windows / self.chosen)
         padded = np.concatenate((order, order))[: passes * self.chosen]
         late = [self._late(state, cls, part)[0].copy() for part in np.split(padded, passes)]
-        return early, late, whole
-
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
-        import numpy as np
-
-        early, late, whole = self._training_passes(image, rng)
         return {"early": early, "late": np.concatenate(late, axis=1), "global": whole}
-
-    def _training_distances(self, image: Any, rng: Any) -> dict[str, Any]:
-        import numpy as np
-
-        early, late, whole = self._training_passes(image, rng)
-        return {
-            "early": self._search["early"](early)[0].copy(),
-            "late": np.concatenate([self._search["late"](part)[0].copy() for part in late], 1),
-            "global": self._search["global"](whole)[0].copy(),
-        }
 
     def select(self, early_scores: Any) -> Any:
         """窓ごとに上位 5 パッチを平均し、大きい順に ``chosen`` 個の窓を選ぶ。"""

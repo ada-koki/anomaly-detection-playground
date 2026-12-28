@@ -55,7 +55,8 @@ class PyramidVitTest(unittest.TestCase):
 
         from adbench.pyramid_vit import build_pyramid_vit
 
-        vit = _tiny_vit(depth=1)
+        # 位置埋め込みの補間が起きない大きさで比べる（Anomalib は timm の補間を差し替える）。
+        vit = _tiny_vit(depth=1, img_size=224)
         image = torch.rand(1, 3, 224, 224)
         with torch.no_grad():
             expected = F.normalize(vit.forward_features(image)[:, 1:], dim=-1)
@@ -166,34 +167,65 @@ class PyramidOpenvinoTest(unittest.TestCase):
         self.assertEqual(exact.shape, (2, 5, 256, 24))
         self.assertGreater(float((exact * actual).sum(-1).mean()), 0.98)
 
-    def test_detector_finds_an_obvious_defect(self) -> None:
+    def _check_detector(self, folder: str) -> None:
         import numpy as np
-        import openvino as ov
 
-        from adbench.pyramid_openvino import PyramidDetector, _to_openvino
-        from adbench.pyramid_vit import build_pyramid_vit
+        from adbench.pyramid_openvino import load_detector
 
         rng = np.random.default_rng(0)
 
         def good():
             return rng.integers(110, 130, (448, 448, 3), dtype=np.uint8)
 
-        with tempfile.TemporaryDirectory() as folder:
-            for name in ("fine", "global"):
-                module = build_pyramid_vit(_tiny_vit(), (32, 32), out_blocks=(0, 1))
-                ov.save_model(_to_openvino(module, (32, 32)), f"{folder}/{name}_f32.xml")
-            detector = PyramidDetector(Path(folder), "f32", bank_size=200, threads=2)
-            with self.assertRaises(RuntimeError):
-                detector.predict(good())
-            detector.fit([good] * 6)
-            normal, _ = detector.predict(good())
-            broken = good()
-            broken[200:280, 60:140] = (255, 0, 0)
-            score, heat = detector.predict(broken)
+        detector = load_detector(Path(folder), "f32", bank_size=200, threads=2)
+        with self.assertRaises(RuntimeError):
+            detector.predict(good())
+        with self.assertRaises(ValueError):
+            detector.fit([good])
+        detector.fit([good] * 6)
+        normal, _ = detector.predict(good())
+        broken = good()
+        broken[200:280, 60:140] = (255, 0, 0)
+        score, heat = detector.predict(broken)
         self.assertGreater(score, normal)
         row, col = divmod(int(heat.argmax()), heat.shape[1])
         self.assertTrue(200 // 14 - 1 <= row <= 280 // 14 + 1)
         self.assertTrue(60 // 14 - 1 <= col <= 140 // 14 + 1)
+
+    def test_full_detector_finds_an_obvious_defect(self) -> None:
+        import openvino as ov
+
+        from adbench.pyramid_openvino import _to_openvino
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("fine", "global"):
+                module = build_pyramid_vit(_tiny_vit(), (32, 32), out_blocks=(0, 1))
+                ov.save_model(_to_openvino(module, (32, 32)), f"{folder}/{name}_f32.xml")
+            self._check_detector(folder)
+
+    def test_staged_detector_finds_an_obvious_defect(self) -> None:
+        import openvino as ov
+        import torch
+
+        from adbench.pyramid_openvino import _convert, _to_openvino
+        from adbench.pyramid_staged import build_staged_vit, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid = (32, 32)
+        early, late = build_staged_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
+        order = [torch.from_numpy(part) for part in window_order([0], 4)]
+        state = torch.rand(4, 256, 24)
+        whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        models = {
+            "early": _to_openvino(early, grid),
+            "late": _convert(late, (state, state[:1, :1], *order)),
+            "global": _to_openvino(whole, grid),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name, model in models.items():
+                ov.save_model(model, f"{folder}/{name}_f32.xml")
+            self._check_detector(folder)
 
     def test_k_center_keeps_rare_samples(self) -> None:
         import numpy as np
