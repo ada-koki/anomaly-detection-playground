@@ -39,6 +39,8 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--dataset-root", type=Path, required=True)
     evaluate.add_argument("--category", required=True)
     evaluate.add_argument("--output", type=Path, required=True)
+    evaluate.add_argument("--train-limit", type=int, default=0,
+                          help="登録に使う良品の枚数（乱数 0 で選ぶ）。0 なら全部")
     evaluate.add_argument("--map-size", type=int, default=448)
     bench = commands.add_parser("bench", help="1枚あたりの処理時間を測る")
     bench.add_argument("--image", type=Path, required=True, help="入力サイズへ拡大して使う")
@@ -63,6 +65,8 @@ def _evaluate(args: argparse.Namespace) -> dict:
     root = args.dataset_root / args.category
     detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
     train = sorted((root / "train" / "good").glob("*.png"))
+    if args.train_limit:
+        train = random.Random(0).sample(train, min(args.train_limit, len(train)))
     start = time.perf_counter()
     detector.fit([lambda path=path: cv2.imread(str(path)) for path in train])
     fit_seconds = time.perf_counter() - start
