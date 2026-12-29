@@ -34,8 +34,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="詳しく計算する窓の割合。1 なら全窓")
     export.add_argument("--cell", type=int, choices=(4, 8, 16), default=16,
                         help="選ばなかった窓をまとめる区画の一辺（パッチ数）")
-    export.add_argument("--scout-keep", type=float, default=1.0,
-                        help="縮小画像で計算する窓の割合。1 なら全部計算する")
+    export.add_argument("--scout-keep", type=float, default=0.15,
+                        help="縮小画像の後半ブロックで細かく計算する区画の割合。1 なら全部")
+    export.add_argument("--scout-weights", type=Path,
+                        help="縮小画像の後半ブロックに使う、再学習済みの重み")
     export.add_argument("--no-scout", action="store_true",
                         help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")
     export.add_argument("--split", type=int, default=4, 
@@ -218,6 +220,7 @@ def main() -> int:
             scout=not args.no_scout,
             cell=args.cell,
             scout_keep=args.scout_keep,
+            scout_weights=args.scout_weights,
         )
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)

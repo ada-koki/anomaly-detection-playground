@@ -132,6 +132,48 @@ class LateStage(nn.Module):
         return torch.stack(outputs)
 
 
+class MixedStage(nn.Module):
+    """選んだ区画は全パッチを、残りの区画は平均 1 個だけを、通常の Attention で計算する。
+
+    入力は ``EarlyStage`` のトークンと CLS、選んだ区画と残りの区画の番号。区画は
+    ``cell`` 四方のパッチで、窓の順、窓の中の順に番号をつける。出力は、選んだ区画の
+    正規化済み特徴 ``(出力ブロック, 選んだ区画のパッチ, 次元)``。
+    """
+
+    def __init__(self, vit: Any, split: int, cell: int, out_blocks: tuple[int, ...]) -> None:
+        super().__init__()
+        self.blocks = vit.blocks[split : max(out_blocks) + 1]
+        self.norm = vit.norm
+        self.outputs = tuple(number - split for number in out_blocks)
+        self.group = cell * cell
+        self.heads = vit.blocks[0].attn.num_heads
+
+    def _attend(self, attn: Any, x: Any, bias: Any) -> Any:
+        count, dim = x.shape[1:]
+        qkv = attn.qkv(x).reshape(1, count, 3, self.heads, dim // self.heads)
+        query, key, value = qkv.permute(2, 0, 3, 1, 4)
+        out = F.scaled_dot_product_attention(query, key, value, attn_mask=bias)
+        return attn.proj(out.transpose(1, 2).reshape(1, count, dim))
+
+    def forward(self, tokens: Any, cls: Any, chosen: Any, rest: Any) -> Any:
+        dim = tokens.shape[-1]
+        cells = tokens.reshape(-1, self.group, dim)
+        fine = cells.index_select(0, chosen).reshape(1, -1, dim)
+        coarse = cells.index_select(0, rest).mean(1)[None]
+        end = 1 + fine.shape[1]
+        # まとめたトークンは、まとめたパッチの数に応じて重く参照する。
+        area = torch.full((rest.shape[0],), math.log(self.group))
+        bias = torch.cat((torch.zeros(end), area))[None, None, None]
+        x = torch.cat((cls, fine, coarse), dim=1)
+        outputs = []
+        for number, block in enumerate(self.blocks):
+            x = x + block.ls1(self._attend(block.attn, block.norm1(x), bias))
+            x = x + block.ls2(block.mlp(block.norm2(x)))
+            if number in self.outputs:
+                outputs.append(F.normalize(self.norm(x[:, 1:end]), dim=-1))
+        return torch.cat(outputs)
+
+
 class PixelEmbedding(nn.Module):
     """0〜255 の BGR 画素の並び ``(数, 588, 1, 1)`` を、パッチの特徴へ変換する。
 
@@ -261,6 +303,27 @@ def build_staged_vit(
     model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
     heads = vit.blocks[0].attn.num_heads
     late = LateStage(model, split, grid, window, cell, out_blocks, heads)
+    return EarlyStage(model, split).eval(), late.eval()
+
+
+def build_scout_vit(
+    vit: Any,
+    grid: tuple[int, int],
+    *,
+    split: int = 4,
+    window: int = 16,
+    cell: int = 4,
+    out_blocks: tuple[int, ...] = (7, 11),
+    refined: Any = None,
+) -> tuple[EarlyStage, MixedStage]:
+    """縮小画像の全パッチを計算する前段と、怪しい区画だけを細かく計算する後段を返す。
+
+    ``refined`` には、粗さの混ざる入力に合わせて再学習した ViT を渡せる。後段だけに使う。
+    """
+    if not 0 < split <= min(out_blocks):
+        raise ValueError("split は 1 以上、かつ最初の出力ブロックより前にしてください")
+    late = MixedStage(refined or vit, split, cell, out_blocks)
+    model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
     return EarlyStage(model, split).eval(), late.eval()
 
 

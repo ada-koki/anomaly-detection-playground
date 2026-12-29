@@ -145,6 +145,53 @@ class PyramidVitTest(unittest.TestCase):
                 actual = focus(*(torch.from_numpy(part) for part in pixels), *indices)
                 self.assertLess((expected - actual).abs().max().item(), 1e-4)
 
+    def test_scout_with_every_cell_equals_full_attention(self) -> None:
+        import torch
+        from torch.nn import functional as F  # noqa: N812
+
+        from adbench.pyramid_openvino import from_windows
+        from adbench.pyramid_staged import build_scout_vit
+
+        # 1 窓なら前半ブロックも通常の Attention と一致する。
+        vit = _tiny_vit(depth=3, img_size=224)
+        image = torch.rand(1, 3, 224, 224)
+        with torch.no_grad():
+            expected = F.normalize(vit.forward_features(image)[:, 1:], dim=-1)[0]
+            early, late = build_scout_vit(vit, (16, 16), split=1, out_blocks=(1, 2))
+            _, tokens, cls = early(image)
+            actual = late(tokens, cls, torch.arange(16), torch.arange(0))
+        self.assertEqual(actual.shape, (2, 256, 24))
+        for channel in (0, 5):
+            restored = from_windows(actual[1, :, channel].numpy(), 16, 16)
+            wanted = expected[:, channel].reshape(16, 16).numpy()
+            self.assertLess(abs(restored - wanted).max(), 1e-5)
+
+    def test_scout_treats_a_uniform_cell_like_its_patches(self) -> None:
+        import torch
+
+        from adbench.pyramid_staged import build_scout_vit
+
+        # 中身がすべて同じ区画は、まとめても、選んだ区画の結果を変えない。
+        _, late = build_scout_vit(_tiny_vit(3), (16, 16), split=1, out_blocks=(1, 2))
+        tokens = torch.rand(16, 1, 24).expand(-1, 16, -1).reshape(1, 256, 24)
+        cls, cells = torch.rand(1, 1, 24), torch.arange(16)
+        with torch.no_grad():
+            full = late(tokens, cls, cells, cells[:0])
+            part = late(tokens, cls, cells[:3], cells[3:])
+        self.assertLess((full[:, :48] - part).abs().max().item(), 1e-5)
+
+    def test_scout_uses_retrained_weights_only_after_the_split(self) -> None:
+        import torch
+
+        from adbench.pyramid_staged import build_scout_vit
+
+        vit, refined = _tiny_vit(3), _tiny_vit(3)
+        with torch.no_grad():
+            refined.blocks[2].mlp.fc1.weight.mul_(2)
+        early, late = build_scout_vit(vit, (16, 16), split=1, out_blocks=(1, 2), refined=refined)
+        self.assertIs(late.blocks[1], refined.blocks[2])
+        self.assertIs(early.model.blocks[0].proj, vit.blocks[0].attn.proj)
+
     def test_scout_size_is_between_the_fine_and_whole_images(self) -> None:
         from adbench.pyramid_staged import scout_grid
 
@@ -316,7 +363,12 @@ class PyramidOpenvinoTest(unittest.TestCase):
         import torch
 
         from adbench.pyramid_openvino import GRID_INFO, _convert, _to_openvino, load_detector
-        from adbench.pyramid_staged import build_focus_vit, split_pixels, window_order
+        from adbench.pyramid_staged import (
+            build_focus_vit,
+            build_scout_vit,
+            split_pixels,
+            window_order,
+        )
         from adbench.pyramid_vit import build_pyramid_vit
 
         grid = (32, 32)
@@ -328,9 +380,16 @@ class PyramidOpenvinoTest(unittest.TestCase):
             return _convert(model, tuple(torch.from_numpy(part) for part in inputs))
 
         whole = _to_openvino(build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2)), grid)
+        early, late = build_scout_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
+        tokens, cells = torch.rand(4, 256, 24), torch.arange(64)
+        refine = _convert(late, (tokens, tokens[:1, :1], cells[:10], cells[10:]))
         cases = {
-            "全窓の縮小画像": {"scout": whole, "focus": partial([0], 4)},
-            "一部の縮小画像": {"scout": partial([0, 1, 2], 4), "focus": partial([0], 16)},
+            "縮小画像を全部計算": {"scout": whole, "focus": partial([0], 4)},
+            "縮小画像を一部だけ細かく計算": {
+                "scout": _to_openvino(early, grid),
+                "refine": refine,
+                "focus": partial([0], 16),
+            },
         }
         for name, models in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as folder:
@@ -344,6 +403,44 @@ class PyramidOpenvinoTest(unittest.TestCase):
                     model.set_rt_info("32 32", GRID_INFO)
                     ov.save_model(model, f"{folder}/{key}_f32.xml")
                 self._check_detector(folder)
+
+    def test_refined_cells_return_to_their_place(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from adbench.pyramid_openvino import CELL, FocusDetector, Parts, to_windows
+
+        place = np.arange(32 * 48, dtype=np.float32).reshape(32, 48)
+        cells = to_windows(place).reshape(-1, CELL**2)
+        early = np.zeros((32, 48), dtype=np.float32)
+        early[8:12, 20:24] = 90000  # 選ばれるはずの区画
+        scores = {
+            "scout": to_windows(early).reshape(1, -1),
+            "refine": lambda chosen: cells[chosen],
+        }
+        picked = []
+
+        def refine(tokens, cls, chosen):
+            picked.extend(chosen)
+            return np.zeros((2, 16, 24)), chosen
+
+        detector = SimpleNamespace(
+            refines=True,
+            grids={"scout": (32, 48)},
+            cells=Parts(1, 96, CELL),
+            _timed=lambda _, function: function(),
+            _scout=lambda _: (None, None, None),
+            _refine=refine,
+            _score=lambda name, _: (
+                scores["scout"] if name == "scout" else scores["refine"](picked)
+            ),
+        )
+        result = FocusDetector._scout_map(detector, None, np.full((16, 16), -1, np.float32))
+        # 選んだ区画は、前半 1 ブロックと後半 2 ブロックの平均になる。
+        np.testing.assert_allclose(result[8:12, 20:24], (90000 + 2 * place[8:12, 20:24]) / 3)
+        result[8:12, 20:24] = -1
+        self.assertEqual(result.min(), result.max())
 
     def test_top_means_follow_the_area(self) -> None:
         import numpy as np
@@ -359,7 +456,7 @@ class PyramidOpenvinoTest(unittest.TestCase):
         import numpy as np
         import torch
 
-        from adbench.pyramid_openvino import FocusDetector, WindowParts
+        from adbench.pyramid_openvino import FocusDetector, Parts
         from adbench.pyramid_vit import build_pyramid_vit
 
         place = np.arange(32 * 32, dtype=np.float32).reshape(32, 32)
@@ -368,16 +465,16 @@ class PyramidOpenvinoTest(unittest.TestCase):
             tokens = model.to_windows(torch.from_numpy(place)[None, None].expand(1, 24, -1, -1))
             scores = tokens[1:2, :, 0].numpy()
             detector = SimpleNamespace(
-                parts={"scout": WindowParts(1, 4, cell)},
-                grids={"scout": (32, 32)},
+                windows=Parts(1, 4, cell),
+                grids={"fine": (32, 32)},
                 own=256,
-                timings={"scout": 0, "search_scout": 0},
+                timings={"focus": 0, "search_focus": 0},
                 select=lambda *_: [[1]],
-                _look=lambda *_: (None, [1]),
+                _focus=lambda *_: (None, [1]),
                 _timed=lambda _, function: function(),
                 _score=lambda *_, scores=scores: scores,
             )
-            fine = FocusDetector._refine(detector, "scout", None, np.zeros((16, 16), np.float32))
+            fine = FocusDetector._look_closer(detector, None, np.zeros((16, 16), np.float32))
             np.testing.assert_array_equal(fine[:16, 16:], place[:16, 16:])
             self.assertEqual(float(abs(fine[16:]).max()), 0)
 
@@ -386,19 +483,18 @@ class PyramidOpenvinoTest(unittest.TestCase):
 
         import numpy as np
 
-        from adbench.pyramid_openvino import FocusDetector, WindowParts
+        from adbench.pyramid_openvino import FocusDetector, Parts
 
         coarse = np.zeros((48, 64), dtype=np.float32)
         coarse[20:28, 20:28] = 5  # 窓 5
         coarse[40:46, 50:60] = 3  # 窓 11
 
-        def chosen(detail, name="focus"):
-            detector = SimpleNamespace(parts={name: WindowParts(2, 12, 16)}, detail=detail)
-            return [group.tolist() for group in FocusDetector.select(detector, name, coarse)]
+        def chosen(detail):
+            detector = SimpleNamespace(windows=Parts(2, 12, 16), detail=detail)
+            return [group.tolist() for group in FocusDetector.select(detector, coarse)]
 
         self.assertEqual(chosen(1), [[5, 11]])
         self.assertEqual(len(chosen(3)), 3)
-        self.assertEqual(chosen(3, "scout"), [[5, 11]])
         self.assertEqual(sorted(sum(chosen(99), [])), list(range(12)))
 
     def test_usual_distance_is_learned_per_reference(self) -> None:
