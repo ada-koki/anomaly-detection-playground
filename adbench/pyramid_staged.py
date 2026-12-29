@@ -18,6 +18,10 @@ from torch.nn import functional as F  # noqa: N812
 
 from .pyramid_vit import build_pyramid_vit, neighbour_tables
 
+PATCH = 14
+PIXEL_MEAN = (0.485, 0.456, 0.406)
+PIXEL_STD = (0.229, 0.224, 0.225)
+
 
 class EarlyStage(nn.Module):
     """画像から ``(正規化済み特徴, トークン, CLS)`` を窓の順で返す。"""
@@ -111,10 +115,12 @@ class LateStage(nn.Module):
         return tuple(x + block.ls2(block.mlp(block.norm2(x))) for x in (fine, coarse, cls))
 
     def forward(self, x: Any, cls: Any, chosen: Any, rest: Any, inverse: Any) -> Any:
-        dim = x.shape[-1]
-        fine = x.index_select(0, chosen)
         coarse = x.index_select(0, rest)
-        coarse = coarse.reshape(coarse.shape[0], self.cells, self.group, dim).mean(2)
+        coarse = coarse.reshape(coarse.shape[0], self.cells, self.group, x.shape[-1]).mean(2)
+        return self.run(x.index_select(0, chosen), coarse, cls, chosen, rest, inverse)
+
+    def run(self, fine: Any, coarse: Any, cls: Any, chosen: Any, rest: Any, inverse: Any) -> Any:
+        """選んだ窓の全パッチ ``fine`` と、残りの窓の区画平均 ``coarse`` から計算する。"""
         outputs = []
         for number, block in enumerate(self.blocks):
             fine, coarse, cls = self._step(block, fine, coarse, cls, chosen, rest, inverse)
@@ -123,17 +129,89 @@ class LateStage(nn.Module):
         return torch.stack(outputs)
 
 
+class PixelEmbedding(nn.Module):
+    """0〜255 の BGR 画素の並び ``(数, 588, 1, 1)`` を、パッチの特徴へ変換する。
+
+    元の畳み込みに、RGB への並べ替えと画素の正規化を織り込んだもの。
+    """
+
+    def __init__(self, patch: Any) -> None:
+        super().__init__()
+        mean = torch.tensor(PIXEL_MEAN).reshape(1, 3, 1, 1)
+        std = torch.tensor(PIXEL_STD).reshape(1, 3, 1, 1)
+        weight, bias = patch.weight.data, patch.bias.data
+        flat = (weight / (255 * std)).flip(1).permute(0, 2, 3, 1).reshape(len(weight), -1)
+        self.project = nn.Conv2d(flat.shape[1], flat.shape[0], 1)
+        self.project.weight.data = flat[:, :, None, None].contiguous()
+        self.project.bias.data = bias - (weight * mean / std).sum((1, 2, 3))
+
+    def forward(self, pixels: Any) -> Any:
+        return self.project(pixels).flatten(1)
+
+
 class FocusStage(nn.Module):
-    """画像から、選んだ窓だけを最初のブロックから詳細に計算する。"""
+    """選んだ窓だけを、最初のブロックから詳細に計算する。
+
+    入力は ``split_pixels`` の結果。パッチの変換は線形なので、残りの窓は、画素を先に
+    平均してから変換しても、変換してから平均するのと同じ値になる。
+    """
 
     def __init__(self, model: Any, late: LateStage) -> None:
         super().__init__()
-        self.model = model
+        self.embed = PixelEmbedding(model.patch)
         self.late = late
+        position = model.position
+        pooled = position.reshape(late.windows, late.cells, late.group, position.shape[-1])
+        self.register_buffer("cls", model.cls.clone())
+        self.register_buffer("fine_position", position.clone())
+        self.register_buffer("coarse_position", pooled.mean(2).clone())
 
-    def forward(self, image: Any, chosen: Any, rest: Any, inverse: Any) -> Any:
-        x = self.model.to_windows(self.model.patch(image)) + self.model.position
-        return self.late(x, self.model.cls, chosen, rest, inverse)
+    def forward(self, fine: Any, coarse: Any, chosen: Any, rest: Any, inverse: Any) -> Any:
+        fine_position = self.fine_position.index_select(0, chosen)
+        coarse_position = self.coarse_position.index_select(0, rest)
+        return self.late.run(
+            self.embed(fine).reshape(fine_position.shape) + fine_position,
+            self.embed(coarse).reshape(coarse_position.shape) + coarse_position,
+            self.cls,
+            chosen,
+            rest,
+            inverse,
+        )
+
+
+def split_pixels(image: Any, chosen: Any, rest: Any, pool: Any = None) -> tuple[Any, Any]:
+    """格子に合う大きさの uint8 画像から、``FocusStage`` に渡す画素を作る。
+
+    選んだ窓は全パッチの画素を、残りの窓は 4×4 パッチごとに平均した画素を返す。
+    ``pool`` に ``ThreadPoolExecutor`` を渡すと並列に計算する。
+    """
+    import numpy as np
+
+    size, step = 16 * PATCH, 3 * PATCH
+    cols = image.shape[1] // size
+
+    def shrink(top: int) -> Any:
+        rows = image[top : top + size].reshape(4, 4, PATCH, -1)
+        total = rows[:, 0].astype(np.uint16)
+        for number in range(1, 4):
+            total += rows[:, number]
+        parts = total.reshape(4, PATCH, cols * 4, 4, step)
+        total = parts[:, :, :, 0] + parts[:, :, :, 1]
+        total += parts[:, :, :, 2]
+        total += parts[:, :, :, 3]
+        cells = total.reshape(4, PATCH, cols, 4, step).transpose(2, 0, 3, 1, 4)
+        return cells.astype(np.float32).reshape(cols, 16, -1, 1, 1) / 16
+
+    def cut(window: int) -> Any:
+        top, left = window // cols * size, window % cols * size
+        part = image[top : top + size, left : left + size]
+        part = part.reshape(4, 4, PATCH, 4, 4, step).transpose(0, 3, 1, 4, 2, 5)
+        return part.astype(np.float32).reshape(256, -1, 1, 1)
+
+    each = map if pool is None else pool.map
+    coarse = np.concatenate(list(each(shrink, range(0, image.shape[0], size))))[rest]
+    fine = np.concatenate(list(each(cut, chosen)))
+    return fine, coarse.reshape(-1, *coarse.shape[2:])
 
 
 def scout_grid(grid: tuple[int, int], whole: int = 32, window: int = 16) -> tuple[int, int]:
@@ -151,6 +229,8 @@ def build_focus_vit(
     out_blocks: tuple[int, ...] = (3, 7, 11),
 ) -> FocusStage:
     """全ブロックで、選んだ窓は詳細に、残りの窓は粗く計算するモデルを作る。"""
+    if (window, cell) != (16, 4):
+        raise ValueError("window は 16、cell は 4 だけに対応しています")
     model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
     heads = vit.blocks[0].attn.num_heads
     late = LateStage(model, 0, grid, window, cell, out_blocks, heads)

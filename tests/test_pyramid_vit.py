@@ -33,6 +33,12 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
 
 
 @unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
+def _picture(height: int, width: int):
+    import numpy as np
+
+    return np.random.default_rng(0).integers(0, 256, (height, width, 3), dtype=np.uint8)
+
+
 class PyramidVitTest(unittest.TestCase):
     def test_every_patch_is_counted_exactly_once(self) -> None:
         from adbench.pyramid_vit import MASKED, neighbour_tables
@@ -100,19 +106,43 @@ class PyramidVitTest(unittest.TestCase):
     def test_focus_model_with_every_window_equals_the_full_model(self) -> None:
         import torch
 
-        from adbench.pyramid_openvino import from_windows, to_windows
-        from adbench.pyramid_staged import build_focus_vit, window_order
+        from adbench.pyramid_openvino import from_windows, preprocess, to_windows
+        from adbench.pyramid_staged import build_focus_vit, split_pixels, window_order
         from adbench.pyramid_vit import build_pyramid_vit
 
-        grid, image = (32, 48), torch.rand(1, 3, 448, 672)
+        grid, picture = (32, 48), _picture(448, 672)
+        image = torch.from_numpy(preprocess(picture, grid))
         with torch.no_grad():
             full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image)
-            order = [torch.from_numpy(part) for part in window_order(range(6), 6)]
-            focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image, *order)
+            order = window_order(range(6), 6)
+            inputs = [torch.from_numpy(p) for p in (*split_pixels(picture, *order[:2]), *order)]
+            focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(*inputs)
         expected = full[1, :, 3].reshape(grid).numpy()
         actual = focus[1, ..., 3].numpy()
         self.assertLess(abs(from_windows(actual, *grid) - expected).max(), 1e-5)
         self.assertLess(abs(to_windows(expected) - actual).max(), 1e-5)
+
+    def test_averaging_pixels_first_equals_averaging_embeddings(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        import torch
+
+        from adbench.pyramid_openvino import preprocess
+        from adbench.pyramid_staged import build_focus_vit, split_pixels, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid, picture = (32, 48), _picture(448, 672)
+        order = window_order([4, 1], 6)
+        focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        with ThreadPoolExecutor(2) as pool, torch.no_grad():
+            pixels = split_pixels(picture, *order[:2], pool)
+            image = torch.from_numpy(preprocess(picture, grid))
+            tokens = full.to_windows(full.patch(image)) + full.position
+            indices = [torch.from_numpy(part) for part in order]
+            expected = focus.late(tokens, full.cls, *indices)
+            actual = focus(*(torch.from_numpy(part) for part in pixels), *indices)
+        self.assertLess((expected - actual).abs().max().item(), 1e-4)
 
     def test_scout_size_is_between_the_fine_and_whole_images(self) -> None:
         from adbench.pyramid_staged import scout_grid
@@ -259,22 +289,26 @@ class PyramidOpenvinoTest(unittest.TestCase):
         import openvino as ov
         import torch
 
-        from adbench.pyramid_openvino import _convert, _to_openvino
-        from adbench.pyramid_staged import build_focus_vit, window_order
+        from adbench.pyramid_openvino import GRID_INFO, _convert, _to_openvino, load_detector
+        from adbench.pyramid_staged import build_focus_vit, split_pixels, window_order
         from adbench.pyramid_vit import build_pyramid_vit
 
-        grid = (32, 32)
-        order = [torch.from_numpy(part) for part in window_order([0], 4)]
+        grid, order = (32, 32), window_order([0], 4)
+        inputs = (*split_pixels(_picture(448, 448), *order[:2]), *order)
         focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
         whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
         models = {
             "scout": _to_openvino(whole, grid),
-            "focus": _convert(focus, (torch.rand(1, 3, 448, 448), *order)),
+            "focus": _convert(focus, tuple(torch.from_numpy(part) for part in inputs)),
             "global": _to_openvino(whole, grid),
         }
         with tempfile.TemporaryDirectory() as folder:
             for name, model in models.items():
                 ov.save_model(model, f"{folder}/{name}_f32.xml")
+            with self.assertRaisesRegex(ValueError, "export"):
+                load_detector(Path(folder), "f32")
+            models["focus"].set_rt_info("32 32", GRID_INFO)
+            ov.save_model(models["focus"], f"{folder}/focus_f32.xml")
             self._check_detector(folder)
 
     def test_top_means_follow_the_area(self) -> None:

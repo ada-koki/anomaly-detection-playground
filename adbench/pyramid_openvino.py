@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -22,6 +23,7 @@ PATCH = 14
 GLOBAL_GRID = (32, 32)
 OUT_BLOCKS = (9, 11)
 FOCUS_BLOCKS = (3, 7, 11)
+GRID_INFO = ["pyramid", "grid"]
 MAX_CANDIDATES = 40_000
 PRIOR_PATCHES = 20
 # 良品の登録で、1 つの窓を合計で何枚分計算するか。
@@ -189,33 +191,33 @@ def export_models(
         return samples
 
     def focused(size: tuple[int, int]) -> tuple[Any, Any]:
-        from .pyramid_staged import (
-            build_focus_vit,
-            scout_grid,
-            window_order,
-        )
+        import numpy as np
+
+        from .pyramid_staged import build_focus_vit, scout_grid, split_pixels, window_order
 
         coarse = scout_grid(size)
         look = build_pyramid_vit(vit(dynamic_img_size=True), coarse, out_blocks=FOCUS_BLOCKS)
         focus = build_focus_vit(vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS)
         windows = focus.late.windows
         order = window_order(range(math.ceil(windows * keep)), windows)
-        image = torch.rand(1, 3, size[0] * PATCH, size[1] * PATCH)
-        inputs = (image, *(torch.from_numpy(part) for part in order))
+        image = np.zeros((size[0] * PATCH, size[1] * PATCH, 3), np.uint8)
+        inputs = (*split_pixels(image, *order[:2]), *order)
+        inputs = tuple(torch.from_numpy(part) for part in inputs)
         return _to_openvino(look, coarse), _convert(focus, inputs)
 
-    def focus_samples(focus: Any, images: list[Any]) -> list[Any]:
+    def focus_samples(focus: Any) -> list[Any]:
         import numpy as np
 
-        from .pyramid_staged import window_order
+        from .pyramid_staged import split_pixels, window_order
 
         rng = np.random.default_rng(0)
-        chosen, rest = focus.input(1).shape[0], focus.input(2).shape[0]
-        windows = chosen + rest
-        return [
-            (image, *window_order(rng.permutation(windows)[:chosen], windows))
-            for image in images
-        ]
+        chosen, rest = focus.input(2).shape[0], focus.input(3).shape[0]
+        samples = []
+        for image in calibration_images:
+            order = window_order(rng.permutation(chosen + rest)[:chosen], chosen + rest)
+            pixels = split_pixels(fit_size(image, CALIBRATION_GRID), *order[:2])
+            samples.append((*pixels, *order))
+        return samples
 
     small_images = calibration(CALIBRATION_GRID)
     models: dict[str, Any] = {}
@@ -226,7 +228,7 @@ def export_models(
         look_large, focus_large = focused(grid)
         pairs = {
             "scout": (look, look_large, calibration(scout_grid(CALIBRATION_GRID))),
-            "focus": (focus, focus_large, focus_samples(focus, small_images)),
+            "focus": (focus, focus_large, focus_samples(focus)),
         }
     elif keep < 1:
         early, late = staged(CALIBRATION_GRID)
@@ -248,7 +250,20 @@ def export_models(
     models["global_f32"] = whole
     models["global_int8"] = _quantize(whole, calibration(GLOBAL_GRID))
     for name, model in models.items():
+        if name.startswith("focus"):
+            model.set_rt_info(" ".join(map(str, grid)), GRID_INFO)
         ov.save_model(model, str(output / f"{name}.xml"), compress_to_fp16=False)
+
+
+def fit_size(image: Any, grid: tuple[int, int]) -> Any:
+    """画像を、格子に合う大きさへ拡大・縮小する。"""
+    import cv2
+
+    size = (grid[1] * PATCH, grid[0] * PATCH)
+    if (image.shape[1], image.shape[0]) == size:
+        return image
+    shrink = size[1] < image.shape[0]
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC)
 
 
 def preprocess(image: Any, grid: tuple[int, int]) -> Any:
@@ -256,12 +271,7 @@ def preprocess(image: Any, grid: tuple[int, int]) -> Any:
     import cv2
     import numpy as np
 
-    size = (grid[1] * PATCH, grid[0] * PATCH)
-    shrink = size[1] < image.shape[0]
-    if (image.shape[1], image.shape[0]) != size:
-        image = cv2.resize(
-            image, size, interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC
-        )
+    image = fit_size(image, grid)
     # blobFromImage は float32 への変換・BGR→RGB・CHW 化をまとめて行う。
     blob = cv2.dnn.blobFromImage(image, 1 / 255.0, swapRB=True)
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -353,15 +363,16 @@ class PyramidDetector:
             self._config["INFERENCE_NUM_THREADS"] = self.threads
         self._models = {}
         for name in self.model_names:
-            path = Path(self.model_dir) / f"{name}_{self.precision}.xml"
-            self._models[name] = self._core.compile_model(str(path), "CPU", self._config)
-        shape = self._models[self.model_names[0]].inputs[0].shape
-        self.grids = {
-            "fine": (shape[2] // PATCH, shape[3] // PATCH),
-            "global": GLOBAL_GRID,
-        }
+            model = self._core.read_model(Path(self.model_dir) / f"{name}_{self.precision}.xml")
+            self._models[name] = self._core.compile_model(model, "CPU", self._config)
+            if name == self.model_names[0]:
+                self.grids = {"fine": self._fine_grid(model), "global": GLOBAL_GRID}
         self._search: dict[str, Any] = {}
         self._stats: dict[str, Any] = {}
+
+    def _fine_grid(self, model: Any) -> tuple[int, int]:
+        shape = model.inputs[0].shape
+        return shape[2] // PATCH, shape[3] // PATCH
 
     def _timed(self, name: str, function: Callable[[], Any]) -> Any:
         start = time.perf_counter()
@@ -573,19 +584,30 @@ class FocusDetector(PyramidDetector):
         super().__post_init__()
         shape = self._models["scout"].input().shape
         self.grids["scout"] = (shape[2] // PATCH, shape[3] // PATCH)
-        inputs = self._models["focus"].inputs
         self.own = 256
-        self.chosen = inputs[1].shape[0]
-        self.windows = self.chosen + inputs[2].shape[0]
+        self.chosen, rest = (part.shape[0] for part in self._models["focus"].inputs[2:4])
+        self.windows = self.chosen + rest
+        self._pool = ThreadPoolExecutor(self.threads or None)
+
+    def _fine_grid(self, model: Any) -> tuple[int, int]:
+        if not model.has_rt_info(GRID_INFO):
+            raise ValueError("以前の形式のモデルです。export で作り直してください")
+        rows, cols = (int(side) for side in model.get_rt_info(GRID_INFO).astype(str).split())
+        return rows, cols
 
     def _query_patches(self, name: str) -> int:
         return self.chosen * self.own if name == "focus" else super()._query_patches(name)
 
     def _inputs(self, image: Any) -> dict[str, Any]:
-        return self._timed(
-            "preprocess",
-            lambda: {name: preprocess(image, grid) for name, grid in self.grids.items()},
-        )
+        """縮小画像は正規化まで行い、元の大きさの画像は uint8 のまま返す。"""
+
+        def run() -> dict[str, Any]:
+            return {
+                name: fit_size(image, grid) if name == "fine" else preprocess(image, grid)
+                for name, grid in self.grids.items()
+            }
+
+        return self._timed("preprocess", run)
 
     def _coarse(self, inputs: dict[str, Any]) -> tuple[Any, Any]:
         look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
@@ -593,10 +615,11 @@ class FocusDetector(PyramidDetector):
         return look, whole
 
     def _focus(self, image: Any, chosen: Any) -> tuple[Any, Any]:
-        from .pyramid_staged import window_order
+        from .pyramid_staged import split_pixels, window_order
 
         order = window_order(chosen, self.windows)
-        features = self._models["focus"]([image, *order])[0]
+        pixels = split_pixels(image, *order[:2], self._pool)
+        features = self._models["focus"]([*pixels, *order])[0]
         return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
 
     def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
