@@ -43,7 +43,7 @@ class PyramidVitTest(unittest.TestCase):
     def test_every_patch_is_counted_exactly_once(self) -> None:
         from adbench.pyramid_vit import MASKED, neighbour_tables
 
-        for cell in (4, 8):
+        for cell in (4, 8, 16):
             _, bias = neighbour_tables(3, 4, 16, cell)
             weights = bias.double().exp() * (bias > MASKED)
             # 12 窓分のパッチと CLS を、過不足なく数えている。
@@ -135,7 +135,7 @@ class PyramidVitTest(unittest.TestCase):
         order = window_order([4, 1], 6)
         image = torch.from_numpy(preprocess(picture, grid))
         indices = [torch.from_numpy(part) for part in order]
-        for cell in (4, 8):
+        for cell in (4, 8, 16):
             with self.subTest(cell=cell), ThreadPoolExecutor(2) as pool, torch.no_grad():
                 focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2), cell=cell)
                 full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2), cell=cell)
@@ -262,7 +262,7 @@ class PyramidOpenvinoTest(unittest.TestCase):
             rng.integers(110, 130, (448, 448, 3), dtype=np.uint8) for _ in range(8)
         )
         good = [lambda image=image: image for image in images]
-        detector = load_detector(Path(folder), "f32", bank_size=200, threads=2)
+        detector = load_detector(Path(folder), "f32", bank_size=1000, threads=2)
         with self.assertRaises(RuntimeError):
             detector.predict(normal_image)
         with self.assertRaises(ValueError):
@@ -319,25 +319,32 @@ class PyramidOpenvinoTest(unittest.TestCase):
         from adbench.pyramid_staged import build_focus_vit, split_pixels, window_order
         from adbench.pyramid_vit import build_pyramid_vit
 
-        grid, order = (32, 32), window_order([0], 4)
-        for cell in (4, 8):
-            with self.subTest(cell=cell):
-                inputs = (*split_pixels(_picture(448, 448), *order[:2], cell=cell), *order)
-                focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2), cell=cell)
-                whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
-                models = {
-                    "scout": _to_openvino(whole, grid),
-                    "focus": _convert(focus, tuple(torch.from_numpy(part) for part in inputs)),
-                    "global": _to_openvino(whole, grid),
-                }
-                with tempfile.TemporaryDirectory() as folder:
-                    for name, model in models.items():
-                        ov.save_model(model, f"{folder}/{name}_f32.xml")
-                    with self.assertRaisesRegex(ValueError, "export"):
-                        load_detector(Path(folder), "f32")
-                    models["focus"].set_rt_info("32 32", GRID_INFO)
-                    ov.save_model(models["focus"], f"{folder}/focus_f32.xml")
-                    self._check_detector(folder)
+        grid = (32, 32)
+
+        def partial(chosen: list[int], cell: int):
+            order = window_order(chosen, 4)
+            inputs = (*split_pixels(_picture(448, 448), *order[:2], cell=cell), *order)
+            model = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2), cell=cell)
+            return _convert(model, tuple(torch.from_numpy(part) for part in inputs))
+
+        whole = _to_openvino(build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2)), grid)
+        cases = {
+            "全窓の縮小画像": {"scout": whole, "focus": partial([0], 4)},
+            "一部の縮小画像": {"scout": partial([0, 1, 2], 4), "focus": partial([0], 16)},
+        }
+        for name, models in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                models["global"] = whole
+                for key, model in models.items():
+                    ov.save_model(model, f"{folder}/{key}_f32.xml")
+                with self.assertRaisesRegex(ValueError, "export"):
+                    load_detector(Path(folder), "f32")
+                for key in ("scout", "focus"):
+                    model = models[key].clone()
+                    model.set_rt_info("32 32", GRID_INFO)
+                    ov.save_model(model, f"{folder}/{key}_f32.xml")
+                self._check_detector(folder)
+
     def test_top_means_follow_the_area(self) -> None:
         import numpy as np
 
@@ -346,28 +353,31 @@ class PyramidOpenvinoTest(unittest.TestCase):
         values = np.arange(100, dtype=np.float32).reshape(10, 10)
         self.assertEqual(top_means(values, (0.001, 0.02, 0.1)).tolist(), [99, 98.5, 94.5])
 
-    def test_focus_scores_return_to_their_place(self) -> None:
+    def test_refined_scores_return_to_their_place(self) -> None:
         from types import SimpleNamespace
 
         import numpy as np
         import torch
 
-        from adbench.pyramid_openvino import FocusDetector
+        from adbench.pyramid_openvino import FocusDetector, WindowParts
         from adbench.pyramid_vit import build_pyramid_vit
 
         place = np.arange(32 * 32, dtype=np.float32).reshape(32, 32)
-        for cell in (4, 8):
+        for cell in (4, 8, 16):
             model = build_pyramid_vit(_tiny_vit(1), (32, 32), out_blocks=(0,), cell=cell)
             tokens = model.to_windows(torch.from_numpy(place)[None, None].expand(1, 24, -1, -1))
-            scores = {"scout": np.zeros(1024, np.float32), "focus": tokens[1:2, :, 0].numpy()}
+            scores = tokens[1:2, :, 0].numpy()
             detector = SimpleNamespace(
-                grids={"fine": (32, 32), "scout": (32, 32)}, timings={"focus": 0, "search_focus": 0},
-                chosen=1, own=256, cell=cell, select=lambda _: [[1]],
-                _inputs=lambda _: {"fine": None}, _coarse=lambda _: (None, None),
-                _focus=lambda *_: (None, [1]), _timed=lambda _, function: function(),
-                _score=lambda name, _, scores=scores: scores.get(name),
+                parts={"scout": WindowParts(1, 4, cell)},
+                grids={"scout": (32, 32)},
+                own=256,
+                timings={"scout": 0, "search_scout": 0},
+                select=lambda *_: [[1]],
+                _look=lambda *_: (None, [1]),
+                _timed=lambda _, function: function(),
+                _score=lambda *_, scores=scores: scores,
             )
-            fine = FocusDetector._distances(detector, None)["fine"]
+            fine = FocusDetector._refine(detector, "scout", None, np.zeros((16, 16), np.float32))
             np.testing.assert_array_equal(fine[:16, 16:], place[:16, 16:])
             self.assertEqual(float(abs(fine[16:]).max()), 0)
 
@@ -376,18 +386,19 @@ class PyramidOpenvinoTest(unittest.TestCase):
 
         import numpy as np
 
-        from adbench.pyramid_openvino import FocusDetector
+        from adbench.pyramid_openvino import FocusDetector, WindowParts
 
         coarse = np.zeros((48, 64), dtype=np.float32)
         coarse[20:28, 20:28] = 5  # 窓 5
         coarse[40:46, 50:60] = 3  # 窓 11
 
-        def chosen(detail):
-            detector = SimpleNamespace(windows=12, chosen=2, detail=detail)
-            return [group.tolist() for group in FocusDetector.select(detector, coarse)]
+        def chosen(detail, name="focus"):
+            detector = SimpleNamespace(parts={name: WindowParts(2, 12, 16)}, detail=detail)
+            return [group.tolist() for group in FocusDetector.select(detector, name, coarse)]
 
         self.assertEqual(chosen(1), [[5, 11]])
         self.assertEqual(len(chosen(3)), 3)
+        self.assertEqual(chosen(3, "scout"), [[5, 11]])
         self.assertEqual(sorted(sum(chosen(99), [])), list(range(12)))
 
     def test_usual_distance_is_learned_per_reference(self) -> None:

@@ -127,14 +127,16 @@ def export_models(
     keep: float = 0.1,
     split: int = 4,
     scout: bool = True,
-    cell: int = 4,
+    scout_keep: float = 0.75,
+    cell: int = 16,
 ) -> None:
     """高解像度用と全体用のモデルを float32 / int8 で保存する。
 
     ``keep`` は詳細に計算する窓の割合。1 なら全窓を計算する ``fine`` を作る。
     1 未満なら、窓を選ぶモデルと、選んだ窓だけを計算するモデルの組を作る。
 
-    ``cell`` は、選ばなかった窓を元の大きさのモデルでまとめる区画の一辺（パッチ数）。
+    ``scout_keep`` は、縮小画像で計算する窓の割合（1 なら全部）。``cell`` は、元の大きさの
+    モデルで、選ばなかった窓をまとめる区画の一辺（パッチ数）。
 
     - ``scout=True``: 縮小画像を計算する ``scout`` と、選んだ窓を元の大きさで計算する ``focus``
     - ``scout=False``: 元の大きさで ``split`` ブロック計算する ``early`` と、続きの ``late``
@@ -145,6 +147,7 @@ def export_models(
     from torch import nn
     from torch.nn import functional as F  # noqa: N812
 
+    from .pyramid_staged import scout_grid
     from .pyramid_vit import build_pyramid_vit
 
     def vit(**kwargs: Any) -> Any:
@@ -197,24 +200,26 @@ def export_models(
             samples.append((state.copy(), cls.copy(), *order))
         return samples
 
-    def focused(size: tuple[int, int]) -> tuple[Any, Any]:
+    def focused(size: tuple[int, int], part: float, cell: int, weigh_area: bool) -> Any:
+        """``part`` の割合の窓だけを詳しく計算するモデル。"""
         import numpy as np
 
-        from .pyramid_staged import build_focus_vit, scout_grid, split_pixels, window_order
+        from .pyramid_staged import build_focus_vit, split_pixels, window_order
 
-        coarse = scout_grid(size)
-        look = build_pyramid_vit(vit(dynamic_img_size=True), coarse, out_blocks=FOCUS_BLOCKS)
         focus = build_focus_vit(
-            vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS, cell=cell
+            vit(dynamic_img_size=True),
+            size,
+            out_blocks=FOCUS_BLOCKS,
+            cell=cell,
+            weigh_area=weigh_area,
         )
         windows = focus.late.windows
-        order = window_order(range(math.ceil(windows * keep)), windows)
+        order = window_order(range(math.ceil(windows * part)), windows)
         image = np.zeros((size[0] * PATCH, size[1] * PATCH, 3), np.uint8)
         inputs = (*split_pixels(image, *order[:2], cell=cell), *order)
-        inputs = tuple(torch.from_numpy(part) for part in inputs)
-        return _to_openvino(look, coarse), _convert(focus, inputs)
+        return _convert(focus, tuple(torch.from_numpy(part) for part in inputs))
 
-    def focus_samples(focus: Any) -> list[Any]:
+    def focus_samples(focus: Any, size: tuple[int, int], cell: int) -> list[Any]:
         import numpy as np
 
         from .pyramid_staged import split_pixels, window_order
@@ -225,7 +230,7 @@ def export_models(
         for image in calibration_images:
             order = window_order(rng.permutation(chosen + rest)[:chosen], chosen + rest)
             pixels = split_pixels(
-                fit_size(image, CALIBRATION_GRID), *order[:2], cell=cell
+                fit_size(image, size), *order[:2], cell=cell
             )
             samples.append((*pixels, *order))
         return samples
@@ -233,14 +238,25 @@ def export_models(
     small_images = calibration(CALIBRATION_GRID)
     models: dict[str, Any] = {}
     if keep < 1 and scout:
-        from .pyramid_staged import scout_grid
-
-        look, focus = focused(CALIBRATION_GRID)
-        look_large, focus_large = focused(grid)
-        pairs = {
-            "scout": (look, look_large, calibration(scout_grid(CALIBRATION_GRID))),
-            "focus": (focus, focus_large, focus_samples(focus)),
-        }
+        # 粗い窓を、元の大きさでは軽く、縮小画像では広さに応じて参照する。
+        focus, focus_large = (
+            focused(size, keep, cell, weigh_area=False) for size in (CALIBRATION_GRID, grid)
+        )
+        pairs = {"focus": (focus, focus_large, focus_samples(focus, CALIBRATION_GRID, cell))}
+        sizes = scout_grid(CALIBRATION_GRID), scout_grid(grid)
+        if scout_keep < 1:
+            look, look_large = (focused(size, scout_keep, 4, weigh_area=True) for size in sizes)
+            samples = focus_samples(look, sizes[0], 4)
+        else:
+            look, look_large = (
+                _to_openvino(
+                    build_pyramid_vit(vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS),
+                    size,
+                )
+                for size in sizes
+            )
+            samples = calibration(sizes[0])
+        pairs["scout"] = (look, look_large, samples)
     elif keep < 1:
         early, late = staged(CALIBRATION_GRID)
         early_large, late_large = staged(grid)
@@ -261,8 +277,8 @@ def export_models(
     models["global_f32"] = whole
     models["global_int8"] = _quantize(whole, calibration(GLOBAL_GRID))
     for name, model in models.items():
-        if name.startswith("focus"):
-            model.set_rt_info(" ".join(map(str, grid)), GRID_INFO)
+        size = scout_grid(grid) if name.startswith("scout") else grid
+        model.set_rt_info(" ".join(map(str, size)), GRID_INFO)
         ov.save_model(model, str(output / f"{name}.xml"), compress_to_fp16=False)
 
 
@@ -579,12 +595,22 @@ class StagedDetector(PyramidDetector):
         return from_windows(score, rows, cols)
 
 
+@dataclass(frozen=True)
+class WindowParts:
+    """選んだ窓だけを計算するモデルの、選ぶ窓の数・窓の総数・区画の一辺。"""
+
+    chosen: int
+    windows: int
+    cell: int
+
+
 @dataclass
 class FocusDetector(PyramidDetector):
     """縮小画像で良品と違う窓を選び、その窓だけを元の大きさで詳しく計算する検知器。
 
-    選ばなかった窓の異常度には、縮小画像で求めた値を使う。縮小画像の異常マップは、
-    元の大きさと全体画像の中間の縮尺として最後の平均にも加える。
+    縮小画像でも、全体画像で良品との違いが大きかった窓だけを計算する。計算しなかった窓の
+    異常度には、1 つ小さい縮尺で求めた値を使う。縮小画像の異常マップは、元の大きさと
+    全体画像の中間の縮尺として最後の平均にも加える。
     """
 
     fine_weight: float = 1 / 3
@@ -593,12 +619,15 @@ class FocusDetector(PyramidDetector):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        shape = self._models["scout"].input().shape
-        self.grids["scout"] = (shape[2] // PATCH, shape[3] // PATCH)
         self.own = 256
-        _, coarse, chosen, rest = (part.shape[0] for part in self._models["focus"].inputs[:4])
-        self.chosen, self.cell = chosen, 16 // math.isqrt(coarse // rest)
-        self.windows = self.chosen + rest
+        self.parts: dict[str, WindowParts] = {}
+        for name, model in self._models.items():
+            if name == "global" or len(model.inputs) == 1:
+                continue
+            _, coarse, chosen, rest = (part.shape[0] for part in model.inputs[:4])
+            self.parts[name] = WindowParts(chosen, chosen + rest, 16 // math.isqrt(coarse // rest))
+        info = self._core.read_model(Path(self.model_dir) / f"scout_{self.precision}.xml")
+        self.grids["scout"] = self._fine_grid(info)
         self._pool = ThreadPoolExecutor(self.threads or None)
 
     def _fine_grid(self, model: Any) -> tuple[int, int]:
@@ -608,30 +637,29 @@ class FocusDetector(PyramidDetector):
         return rows, cols
 
     def _query_patches(self, name: str) -> int:
-        return self.chosen * self.own if name == "focus" else super()._query_patches(name)
+        key = "focus" if name == "fine" else name
+        return self.parts[key].chosen * self.own if key in self.parts else super()._query_patches(key)
 
     def _inputs(self, image: Any) -> dict[str, Any]:
-        """縮小画像は正規化まで行い、元の大きさの画像は uint8 のまま返す。"""
+        """窓を選んで計算するモデルの画像は、uint8 のまま返す。"""
 
         def run() -> dict[str, Any]:
+            raw = {"fine", *self.parts}
             return {
-                name: fit_size(image, grid) if name == "fine" else preprocess(image, grid)
+                name: fit_size(image, grid) if name in raw else preprocess(image, grid)
                 for name, grid in self.grids.items()
             }
 
         return self._timed("preprocess", run)
 
-    def _coarse(self, inputs: dict[str, Any]) -> tuple[Any, Any]:
-        look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
-        whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
-        return look, whole
-
-    def _focus(self, image: Any, chosen: Any) -> tuple[Any, Any]:
+    def _look(self, name: str, image: Any, chosen: Any) -> tuple[Any, Any]:
+        """``chosen`` の窓だけを詳しく計算し、特徴と窓番号を返す。"""
         from .pyramid_staged import split_pixels, window_order
 
-        order = window_order(chosen, self.windows)
-        pixels = split_pixels(image, *order[:2], self._pool, self.cell)
-        features = self._models["focus"]([*pixels, *order])[0]
+        part = self.parts[name]
+        order = window_order(chosen, part.windows)
+        pixels = split_pixels(image, *order[:2], self._pool, part.cell)
+        features = self._models[name]([*pixels, *order])[0]
         return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
 
     def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
@@ -643,48 +671,57 @@ class FocusDetector(PyramidDetector):
         import numpy as np
 
         inputs = self._inputs(image)
-        look, whole = self._coarse(inputs)
-        parts = [
-            self._focus(inputs["fine"], chosen)[0].copy()
-            for chosen in window_passes(self.windows, self.chosen, rng)[
-                : math.ceil(WINDOW_VIEWS * self.windows / (images * self.chosen))
-            ]
-        ]
-        return {"scout": look, "focus": np.concatenate(parts, axis=1), "global": whole}
+        result = {"global": self._models["global"](inputs["global"])[0]}
+        if "scout" not in self.parts:
+            result["scout"] = self._models["scout"](inputs["scout"])[0]
+        for name, part in self.parts.items():
+            passes = window_passes(part.windows, part.chosen, rng)
+            passes = passes[: math.ceil(WINDOW_VIEWS * part.windows / (images * part.chosen))]
+            picture = inputs["fine" if name == "focus" else name]
+            looks = [self._look(name, picture, chosen)[0].copy() for chosen in passes]
+            result[name] = np.concatenate(looks, axis=1)
+        return result
 
-    def select(self, coarse_map: Any) -> list[Any]:
-        """上位 20 パッチの平均が大きい順に、``chosen`` 個ずつ ``detail`` 組の窓を選ぶ。"""
+    def select(self, name: str, coarse_map: Any) -> list[Any]:
+        """上位 20 パッチの平均が大きい順に窓を選ぶ。``focus`` では ``detail`` 組を選ぶ。"""
         import numpy as np
 
+        part = self.parts[name]
         top = np.partition(to_windows(coarse_map), -20, axis=1)[:, -20:].mean(axis=1)
         order = np.argsort(-top)
-        passes = min(max(1, self.detail), math.ceil(self.windows / self.chosen))
-        return np.split(np.concatenate((order, order))[: passes * self.chosen], passes)
+        wanted = max(1, self.detail) if name == "focus" else 1
+        passes = min(wanted, math.ceil(part.windows / part.chosen))
+        return np.split(np.concatenate((order, order))[: passes * part.chosen], passes)
 
-    def _distances(self, image: Any) -> dict[str, Any]:
+    def _refine(self, name: str, image: Any, coarse_map: Any) -> Any:
+        """1 つ小さい縮尺の異常マップのうち、怪しい窓だけを計算し直した異常マップを返す。"""
         import cv2
 
-        inputs = self._inputs(image)
-        look, whole = self._coarse(inputs)
-        rows, cols = self.grids["fine"]
-        look = self._score("scout", look)
-        coarse = look.reshape(self.grids["scout"])
-        coarse = cv2.resize(coarse, (cols, rows), interpolation=cv2.INTER_LINEAR)
-        result = to_windows(coarse, cell=self.cell)
-        spent = {"focus": 0.0, "search_focus": 0.0}
-        for group in self.select(coarse):
+        part = self.parts[name]
+        rows, cols = self.grids["fine" if name == "focus" else name]
+        coarse = cv2.resize(coarse_map, (cols, rows), interpolation=cv2.INTER_LINEAR)
+        result = to_windows(coarse, cell=part.cell)
+        spent = {name: 0.0, f"search_{name}": 0.0}
+        for group in self.select(name, coarse):
             features, chosen = self._timed(
-                "focus", lambda group=group: self._focus(inputs["fine"], group)
+                name, lambda group=group: self._look(name, image, group)
             )
-            result[chosen] = self._score("focus", features).reshape(self.chosen, self.own)
-            for name in spent:
-                spent[name] += self.timings[name]
+            result[chosen] = self._score(name, features).reshape(part.chosen, self.own)
+            for key in spent:
+                spent[key] += self.timings[key]
         self.timings.update(spent)
-        return {
-            "fine": from_windows(result, rows, cols, cell=self.cell),
-            "scout": look,
-            "global": self._score("global", whole),
-        }
+        return from_windows(result, rows, cols, cell=part.cell)
+
+    def _distances(self, image: Any) -> dict[str, Any]:
+        inputs = self._inputs(image)
+        whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
+        whole = self._score("global", whole).reshape(self.grids["global"])
+        if "scout" in self.parts:
+            look = self._refine("scout", inputs["scout"], whole)
+        else:
+            look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
+            look = self._score("scout", look).reshape(self.grids["scout"])
+        return {"fine": self._refine("focus", inputs["fine"], look), "scout": look, "global": whole}
 
 
 def top_means(anomaly_map: Any, areas: Sequence[float]) -> Any:

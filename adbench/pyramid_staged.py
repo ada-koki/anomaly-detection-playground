@@ -52,6 +52,7 @@ class LateStage(nn.Module):
         cell: int,
         out_blocks: tuple[int, ...],
         heads: int,
+        weigh_area: bool = True,
     ) -> None:
         super().__init__()
         self.blocks = model.blocks[split:]
@@ -64,6 +65,8 @@ class LateStage(nn.Module):
         self.heads = heads
         index, bias = neighbour_tables(rows, cols, window, cell)
         own_cells = torch.full((self.windows, self.cells), 2 * math.log(cell))
+        if not weigh_area:
+            bias, own_cells = bias.clamp(max=0), torch.zeros_like(own_cells)
         self.register_buffer("index", index)
         self.register_buffer("fine_bias", bias)
         self.register_buffer("coarse_bias", torch.cat((own_cells, bias[:, self.own :]), 1))
@@ -229,13 +232,17 @@ def build_focus_vit(
     window: int = 16,
     cell: int = 4,
     out_blocks: tuple[int, ...] = (3, 7, 11),
+    weigh_area: bool = True,
 ) -> FocusStage:
-    """全ブロックで、選んだ窓は詳細に、残りの窓は粗く計算するモデルを作る。"""
+    """全ブロックで、選んだ窓は詳細に、残りの窓は粗く計算するモデルを作る。
+
+    ``weigh_area`` が真なら、まとめたトークンを、まとめたパッチの数に応じて重く参照する。
+    """
     if window != 16:
         raise ValueError("window は 16 だけに対応しています")
     model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
     heads = vit.blocks[0].attn.num_heads
-    late = LateStage(model, 0, grid, window, cell, out_blocks, heads)
+    late = LateStage(model, 0, grid, window, cell, out_blocks, heads, weigh_area)
     return FocusStage(model, late).eval()
 
 
