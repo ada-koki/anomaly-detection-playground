@@ -23,6 +23,8 @@ OUT_BLOCKS = (9, 11)
 FOCUS_BLOCKS = (3, 7, 11)
 MAX_CANDIDATES = 40_000
 PRIOR_PATCHES = 20
+# 良品の登録で、1 つの窓を合計で何枚分計算するか。
+WINDOW_VIEWS = 40
 CALIBRATION_GRID = (80, 80)
 
 
@@ -411,11 +413,12 @@ class PyramidDetector:
         if len(images) < 2:
             raise ValueError("良品画像は2枚以上必要です")
         rng = np.random.default_rng(0)
+        held_out = len(images[1::5])
         candidates: dict[str, list[Any]] = {}
         for number, load in enumerate(images):
             if number % 5 == 1:
                 continue
-            for name, value in self._training_features(load(), rng).items():
+            for name, value in self._training_features(load(), rng, len(images) - held_out).items():
                 rows = rng.permutation(value.shape[1])[:per_image]
                 candidates.setdefault(name, []).append(value[:, rows].copy())
         for name, parts in candidates.items():
@@ -425,7 +428,7 @@ class PyramidDetector:
             self._search[name] = self._build_search(bank, self._query_patches(name))
         nearest: dict[str, list[Any]] = {name: [] for name in candidates}
         for load in images[1::5]:
-            for name, value in self._training_features(load(), rng).items():
+            for name, value in self._training_features(load(), rng, held_out).items():
                 size = self._query_patches(name)
                 for start in range(0, value.shape[1], size):
                     found = self._search[name](value[:, start : start + size])
@@ -437,7 +440,7 @@ class PyramidDetector:
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
 
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
         return self.features(image)
 
     def _score(self, name: str, features: Any) -> Any:
@@ -516,7 +519,7 @@ class StagedDetector(PyramidDetector):
         features = self._models["late"]([state, cls, *order])[0]
         return features.reshape(features.shape[0], -1, self.dim), order[0]
 
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
         """全窓を一度は選ぶように、後段を何度か計算する。"""
         import numpy as np
 
@@ -592,15 +595,21 @@ class FocusDetector(PyramidDetector):
         features = self._models["focus"]([image, *order])[0]
         return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
 
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
-        """全窓を一度は選ぶように、詳しい計算を何度か行う。"""
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
+        """窓の組を変えて、詳しい計算を何度か行う。
+
+        良品が ``images`` 枚あるとき、どの窓もその全体で平均 ``WINDOW_VIEWS`` 回以上
+        選ばれる回数にする。枚数が少なければ、1 枚ごとに全窓を計算する。
+        """
         import numpy as np
 
         inputs = self._inputs(image)
         look, whole = self._coarse(inputs)
         parts = [
             self._focus(inputs["fine"], chosen)[0].copy()
-            for chosen in window_passes(self.windows, self.chosen, rng)
+            for chosen in window_passes(self.windows, self.chosen, rng)[
+                : math.ceil(WINDOW_VIEWS * self.windows / (images * self.chosen))
+            ]
         ]
         return {"scout": look, "focus": np.concatenate(parts, axis=1), "global": whole}
 
