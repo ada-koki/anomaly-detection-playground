@@ -285,35 +285,6 @@ class PyramidOpenvinoTest(unittest.TestCase):
         values = np.arange(100, dtype=np.float32).reshape(10, 10)
         self.assertEqual(top_means(values, (0.001, 0.02, 0.1)).tolist(), [99, 98.5, 94.5])
 
-    def test_small_defects_raise_the_score_after_enough_good_images(self) -> None:
-        from types import SimpleNamespace
-
-        import numpy as np
-
-        from adbench.pyramid_openvino import PyramidDetector
-
-        rng = np.random.default_rng(0)
-
-        def distances():
-            noise = rng.normal(size=(32, 32)).astype(np.float32)
-            return {"fine": noise, "global": np.zeros((32, 32), dtype=np.float32)}
-
-        def score(good_images, maps, areas=(0.001, 0.003, 0.01)):
-            fake = SimpleNamespace(
-                grids={"fine": (32, 32)}, fine_weight=0.5, score_area=areas, _search=True,
-                _good=[distances() for _ in range(good_images)], _usual={},
-                _to_map=lambda name, value: value, _distances=lambda image: maps,
-                _timed=lambda name, run: run(),
-            )
-            for name in ("_fuse", "_usual_scores"):
-                setattr(fake, name, getattr(PyramidDetector, name).__get__(fake))
-            return PyramidDetector.predict(fake, None)[0]
-
-        defect = distances()
-        defect["fine"][3, 3] = 9
-        self.assertGreater(score(20, defect), 2 * score(20, defect, (0.01,)))
-        self.assertEqual(score(3, defect), score(3, defect, (0.01,)))
-
     def test_focus_selection_follows_detail(self) -> None:
         from types import SimpleNamespace
 

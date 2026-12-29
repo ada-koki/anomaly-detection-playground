@@ -4,7 +4,8 @@
 
 - 高解像度の特徴だけでは大域的な異常（部品の入れ違いなど）に弱くなるため、
   448px に縮小した全体画像の特徴（通常の Attention）を必ず併用する。
-- ブロック 10 と 12（1 始まり）の距離を、良品で標準化してから平均する。
+- ブロックごと（全体画像は 10・12、縮小画像と元の大きさは 4・8・12。1 始まり）の
+  距離を、良品で標準化してから平均する。
 - 良品のメモリバンクは k-center で代表点に絞る。
 """
 
@@ -25,8 +26,6 @@ MAX_CANDIDATES = 40_000
 PRIOR_PATCHES = 20
 # 良品の登録で、1 つの窓を合計で何枚分計算するか。
 WINDOW_VIEWS = 40
-# 面積ごとの普段のスコアを測るのに要る、見本に使っていない良品の枚数。
-MIN_SCORE_IMAGES = 10
 CALIBRATION_GRID = (80, 80)
 
 
@@ -325,10 +324,9 @@ class PyramidDetector:
     Attributes:
         detail: 詳しく見る窓の数を、モデルを作ったときの何倍にするか。大きいほど
             見落としにくく、遅くなる。``FocusDetector`` だけで有効。
-        score_area: 画像スコアに使う、異常度が高い面積の割合。複数あれば、面積ごとに
-            良品の普段の値からの離れ具合を求め、最も大きいものを使う。小さい値だけに
-            するほど小さな傷がスコアに出やすく、ごみなどにも反応しやすい。良品が
-            50 枚に満たないと普段の値が不確かなので、最も大きい面積だけを使う。
+        score_area: 画像スコアに使う、異常度が高い面積の割合。複数あれば、面積ごとの
+            平均をさらに平均する。小さいほど小さな傷がスコアに出やすく、ごみなどにも
+            反応しやすい。
         fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは縮小した
             画像の重みで、複数あれば等分する。
     """
@@ -338,7 +336,7 @@ class PyramidDetector:
     bank_size: int = 5000
     threads: int = 0
     detail: int = 1
-    score_area: tuple[float, ...] = (0.001, 0.003, 0.01)
+    score_area: tuple[float, ...] = (0.003, 0.01)
     fine_weight: float = 0.5
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
@@ -364,8 +362,6 @@ class PyramidDetector:
         }
         self._search: dict[str, Any] = {}
         self._stats: dict[str, Any] = {}
-        self._good: list[dict[str, Any]] = []
-        self._usual: dict[str, Any] = {}
 
     def _timed(self, name: str, function: Callable[[], Any]) -> Any:
         start = time.perf_counter()
@@ -442,8 +438,6 @@ class PyramidDetector:
         for name, parts in nearest.items():
             distance, index = (np.concatenate(part, axis=1) for part in zip(*parts, strict=True))
             self._stats[name] = usual_distance(distance, index, self.bank_size)
-        self._good = [self._distances(load()) for load in images[1::5]]
-        self._usual = {}
 
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
@@ -467,20 +461,13 @@ class PyramidDetector:
 
     def predict(self, image: Any) -> tuple[float, Any]:
         """``(画像スコア, パッチ格子の異常マップ)`` を返す。"""
-        import cv2
-        import numpy as np
-
         if not self._search:
             raise RuntimeError("先に fit で良品を登録してください")
         distances = self._distances(image)
 
         def score() -> tuple[float, Any]:
             result = self._fuse(distances)
-            areas = tuple(sorted(self.score_area))
-            if len(self._good) < MIN_SCORE_IMAGES:
-                return float(top_means(result, areas[-1:])[0]), result
-            mean, std = self._usual_scores(self.fine_weight, areas)
-            return float(((top_means(result, areas) - mean) / std).max()), result
+            return float(top_means(result, self.score_area).mean()), result
 
         return self._timed("fuse", score)
 
@@ -494,16 +481,6 @@ class PyramidDetector:
         shrunk = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps.values()]
         weight = self.fine_weight
         return weight * fine + (1 - weight) * sum(shrunk) / len(shrunk)
-
-    def _usual_scores(self, weight: float, areas: tuple[float, ...]) -> tuple[Any, Any]:
-        """見本に使っていない良品のスコアの平均と標準偏差を、面積ごとに返す。"""
-        import numpy as np
-
-        if self._usual.get("key") != (weight, areas):
-            scores = np.stack([top_means(self._fuse(good), areas) for good in self._good])
-            value = (scores.mean(axis=0), scores.std(axis=0) + 1e-6)
-            self._usual = {"key": (weight, areas), "value": value}
-        return self._usual["value"]
 
     def _to_map(self, name: str, score: Any) -> Any:
         return score.reshape(self.grids[name])
