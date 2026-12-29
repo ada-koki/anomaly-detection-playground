@@ -34,13 +34,14 @@ def _parser() -> argparse.ArgumentParser:
                         help="詳しく計算する窓の割合。1 なら全窓")
     export.add_argument("--cell", type=int, choices=(4, 8, 16), default=16,
                         help="選ばなかった窓をまとめる区画の一辺（パッチ数）")
-    export.add_argument("--scout-keep", type=float, default=0.15,
-                        help="縮小画像の後半ブロックで細かく計算する区画の割合。1 なら全部")
+    export.add_argument("--scout-keep", type=float,
+                        help="縮小画像の後半ブロックで細かく計算する区画の割合。1 なら全部。"
+                             "省くと、--scout-weights があれば 0.15、なければ 1")
     export.add_argument("--scout-weights", type=Path,
                         help="縮小画像の後半ブロックに使う、再学習済みの重み")
     export.add_argument("--no-scout", action="store_true",
                         help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")
-    export.add_argument("--split", type=int, default=4, 
+    export.add_argument("--split", type=int, default=4,
                         help="--no-scout のとき、窓を選ぶ前に全窓で計算するブロック数")
     export.add_argument("--calibration", required=True, help="校正用の良品画像の glob")
     export.add_argument("--calibration-count", type=int, default=30)

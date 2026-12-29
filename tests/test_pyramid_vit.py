@@ -180,6 +180,29 @@ class PyramidVitTest(unittest.TestCase):
             part = late(tokens, cls, cells[:3], cells[3:])
         self.assertLess((full[:, :48] - part).abs().max().item(), 1e-5)
 
+    def test_retraining_model_matches_the_exported_one(self) -> None:
+        import torch
+
+        from adbench.pyramid_staged import build_scout_vit
+        from scripts.train_mixed_vit import MixedViT, cell_order
+
+        vit = _tiny_vit(12, img_size=336)
+        model, chosen = MixedViT(vit).eval(), torch.tensor([[2, 7, 30]])
+        _, late = build_scout_vit(_tiny_vit(12), (16, 16), out_blocks=(7, 11), refined=vit)
+        with torch.no_grad():
+            early = model.early(torch.rand(1, 3, 336, 336))
+            full = model.full(early)
+            for expected, actual in zip(
+                full, model.mixed(early, torch.arange(36)[None], 4), strict=True
+            ):
+                self.assertLess((expected - actual).abs().max().item(), 1e-5)
+            tokens = early[0, 1:][cell_order(1).flatten()]
+            rest = [number for number in range(36) if number not in chosen[0]]
+            exported = late(tokens, early[:, :1], chosen[0], torch.tensor(rest))
+            fine = cell_order(1)[chosen[0]].flatten()
+            for expected, actual in zip(exported, model.mixed(early, chosen, 4), strict=True):
+                self.assertLess((expected - actual[0, fine]).abs().max().item(), 1e-5)
+
     def test_scout_uses_retrained_weights_only_after_the_split(self) -> None:
         import torch
 

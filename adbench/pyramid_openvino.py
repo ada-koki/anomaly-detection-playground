@@ -130,7 +130,7 @@ def export_models(
     keep: float = 0.1,
     split: int = 4,
     scout: bool = True,
-    scout_keep: float = 0.15,
+    scout_keep: float | None = None,
     scout_weights: Path | None = None,
     cell: int = 16,
 ) -> None:
@@ -142,6 +142,7 @@ def export_models(
     ``scout_keep`` は、縮小画像の後半ブロックで細かく計算する区画（4×4 パッチ）の割合。
     1 なら、後半ブロックでも全パッチを計算する。``scout_weights`` は、そこに使う再学習済みの
     重み（``scripts/train_mixed_vit.py`` の出力）で、省くと元の DINOv2 の重みを使う。
+    ``scout_keep`` を省くと、再学習済みの重みがあれば 0.15、なければ 1 にする。
     ``cell`` は、元の大きさのモデルで、選ばなかった窓をまとめる区画の一辺（パッチ数）。
 
     - ``scout=True``: 縮小画像を計算する ``scout``（``scout_keep`` が 1 未満なら、続きの
@@ -156,6 +157,9 @@ def export_models(
 
     from .pyramid_staged import scout_grid
     from .pyramid_vit import build_pyramid_vit
+
+    if scout_keep is None:
+        scout_keep = 1 if scout_weights is None else 0.15
 
     def vit(**kwargs: Any) -> Any:
         return timm.create_model(encoder, pretrained=True, **kwargs).eval()
