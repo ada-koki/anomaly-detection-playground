@@ -76,7 +76,7 @@ score, heatmap = detector.predict(cv2.imread("sample.png"))
 ## 向きがそろわない部品
 
 ネジのような細長い部品の向きがばらばらで、良品が少ないときは、`eval --align-band 0.4` で向きをそろえてから
-検査できます（[検証記録](verification/dinov2_highres.md#良品のばらつきへの対応)）。背景が一様で、
+検査できます（[検証記録](verification/dinov2_highres.md#向きをそろえる前処理)）。背景が一様で、
 部品が 1 つだけ写り、両端の太さが違う画像を想定しています。Python では `adbench.alignment.align` を使います。
 
 ## 注意
