@@ -114,13 +114,17 @@ def export_models(
     calibration_images: Sequence[Any],
     *,
     encoder: str = "vit_small_patch14_dinov2",
-    keep: float = 0.4,
+    keep: float = 0.2,
     split: int = 4,
+    scout: bool = True,
 ) -> None:
     """高解像度用と全体用のモデルを float32 / int8 で保存する。
 
-    ``keep`` は最後のブロックまで計算する窓の割合。1 なら全窓を計算する
-    ``fine`` を、1 未満なら前段 ``early``（``split`` ブロック）と後段 ``late`` を作る。
+    ``keep`` は詳細に計算する窓の割合。1 なら全窓を計算する ``fine`` を作る。
+    1 未満なら、窓を選ぶモデルと、選んだ窓だけを計算するモデルの組を作る。
+
+    - ``scout=True``: 縮小画像を ``split`` ブロック計算する ``scout`` と、``focus``
+    - ``scout=False``: 元の大きさで ``split`` ブロック計算する ``early`` と、続きの ``late``
     """
     import openvino as ov
     import timm
@@ -180,9 +184,51 @@ def export_models(
             samples.append((state.copy(), cls.copy(), *order))
         return samples
 
+    def focused(size: tuple[int, int]) -> tuple[Any, Any]:
+        from .pyramid_staged import (
+            ScoutStage,
+            build_focus_vit,
+            build_staged_vit,
+            scout_grid,
+            window_order,
+        )
+
+        coarse = scout_grid(size)
+        early, _ = build_staged_vit(
+            vit(dynamic_img_size=True), coarse, split=split, out_blocks=OUT_BLOCKS
+        )
+        focus = build_focus_vit(vit(dynamic_img_size=True), size, out_blocks=OUT_BLOCKS)
+        windows = focus.late.windows
+        order = window_order(range(math.ceil(windows * keep)), windows)
+        image = torch.rand(1, 3, size[0] * PATCH, size[1] * PATCH)
+        inputs = (image, *(torch.from_numpy(part) for part in order))
+        return _to_openvino(ScoutStage(early), coarse), _convert(focus, inputs)
+
+    def focus_samples(focus: Any, images: list[Any]) -> list[Any]:
+        import numpy as np
+
+        from .pyramid_staged import window_order
+
+        rng = np.random.default_rng(0)
+        chosen, rest = focus.input(1).shape[0], focus.input(2).shape[0]
+        windows = chosen + rest
+        return [
+            (image, *window_order(rng.permutation(windows)[:chosen], windows))
+            for image in images
+        ]
+
     small_images = calibration(CALIBRATION_GRID)
     models: dict[str, Any] = {}
-    if keep < 1:
+    if keep < 1 and scout:
+        from .pyramid_staged import scout_grid
+
+        look, focus = focused(CALIBRATION_GRID)
+        look_large, focus_large = focused(grid)
+        pairs = {
+            "scout": (look, look_large, calibration(scout_grid(CALIBRATION_GRID))),
+            "focus": (focus, focus_large, focus_samples(focus, small_images)),
+        }
+    elif keep < 1:
         early, late = staged(CALIBRATION_GRID)
         early_large, late_large = staged(grid)
         pairs = {
@@ -293,7 +339,7 @@ class PyramidDetector:
         for name in self.model_names:
             path = Path(self.model_dir) / f"{name}_{self.precision}.xml"
             self._models[name] = self._core.compile_model(str(path), "CPU", self._config)
-        shape = self._models[self.model_names[0]].input().shape
+        shape = self._models[self.model_names[0]].inputs[0].shape
         self.grids = {
             "fine": (shape[2] // PATCH, shape[3] // PATCH),
             "global": GLOBAL_GRID,
@@ -461,10 +507,10 @@ class StagedDetector(PyramidDetector):
         import numpy as np
 
         early, state, cls, whole = self._early(image)
-        order = rng.permutation(self.windows)
-        passes = math.ceil(self.windows / self.chosen)
-        padded = np.concatenate((order, order))[: passes * self.chosen]
-        late = [self._late(state, cls, part)[0].copy() for part in np.split(padded, passes)]
+        late = [
+            self._late(state, cls, chosen)[0].copy()
+            for chosen in window_passes(self.windows, self.chosen, rng)
+        ]
         return {"early": early, "late": np.concatenate(late, axis=1), "global": whole}
 
     def select(self, early_scores: Any) -> Any:
@@ -490,6 +536,98 @@ class StagedDetector(PyramidDetector):
         return from_windows(score, rows, cols)
 
 
+@dataclass
+class FocusDetector(PyramidDetector):
+    """縮小画像で良品と違う窓を選び、その窓だけを元の大きさで詳しく計算する検知器。
+
+    選ばなかった窓の異常度には、縮小画像で求めた値を使う。
+    """
+
+    model_names: ClassVar[tuple[str, ...]] = ("focus", "scout", "global")
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        shape = self._models["scout"].input().shape
+        self.grids["scout"] = (shape[2] // PATCH, shape[3] // PATCH)
+        inputs = self._models["focus"].inputs
+        self.own = 256
+        self.chosen = inputs[1].shape[0]
+        self.windows = self.chosen + inputs[2].shape[0]
+
+    def _query_patches(self, name: str) -> int:
+        return self.chosen * self.own if name == "focus" else super()._query_patches(name)
+
+    def _inputs(self, image: Any) -> dict[str, Any]:
+        return self._timed(
+            "preprocess",
+            lambda: {name: preprocess(image, grid) for name, grid in self.grids.items()},
+        )
+
+    def _coarse(self, inputs: dict[str, Any]) -> tuple[Any, Any]:
+        look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
+        whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
+        return look.reshape(1, -1, look.shape[-1]), whole
+
+    def _focus(self, image: Any, chosen: Any) -> tuple[Any, Any]:
+        from .pyramid_staged import window_order
+
+        order = window_order(chosen, self.windows)
+        features = self._models["focus"]([image, *order])[0]
+        return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
+
+    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+        """全窓を一度は選ぶように、詳しい計算を何度か行う。"""
+        import numpy as np
+
+        inputs = self._inputs(image)
+        look, whole = self._coarse(inputs)
+        parts = [
+            self._focus(inputs["fine"], chosen)[0].copy()
+            for chosen in window_passes(self.windows, self.chosen, rng)
+        ]
+        return {"scout": look, "focus": np.concatenate(parts, axis=1), "global": whole}
+
+    def select(self, coarse_map: Any) -> Any:
+        """窓ごとに上位 20 パッチを平均し、大きい順に ``chosen`` 個の窓を選ぶ。"""
+        import numpy as np
+
+        top = np.partition(to_windows(coarse_map), -20, axis=1)[:, -20:].mean(axis=1)
+        return np.argsort(-top)[: self.chosen]
+
+    def _distances(self, image: Any) -> dict[str, Any]:
+        import cv2
+
+        inputs = self._inputs(image)
+        look, whole = self._coarse(inputs)
+        rows, cols = self.grids["fine"]
+        coarse = from_windows(self._score("scout", look), *self.grids["scout"])
+        coarse = cv2.resize(coarse, (cols, rows), interpolation=cv2.INTER_LINEAR)
+        features, chosen = self._timed(
+            "focus", lambda: self._focus(inputs["fine"], self.select(coarse))
+        )
+        result = to_windows(coarse)
+        result[chosen] = self._score("focus", features).reshape(self.chosen, self.own)
+        return {"fine": from_windows(result, rows, cols), "global": self._score("global", whole)}
+
+
+def window_passes(windows: int, chosen: int, rng: Any) -> list[Any]:
+    """全窓をどれかの回で必ず選ぶように、``chosen`` 個ずつの組へ分ける。"""
+    import numpy as np
+
+    order = rng.permutation(windows)
+    passes = math.ceil(windows / chosen)
+    padded = np.concatenate((order, order))[: passes * chosen]
+    return np.split(padded, passes)
+
+
+def to_windows(grid: Any, window: int = 16, cell: int = 4) -> Any:
+    """格子 ``(縦, 横)`` を、窓の順に並んだ ``(窓, 窓内パッチ)`` へ並べ替える。"""
+    rows, cols = grid.shape
+    side = window // cell
+    parts = grid.reshape(rows // window, side, cell, cols // window, side, cell)
+    return parts.transpose(0, 3, 1, 4, 2, 5).reshape(-1, window * window).copy()
+
+
 def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int = 4) -> Any:
     """窓の順に並んだ ``(窓, 窓内パッチ)`` を、格子 ``(rows, cols)`` へ戻す。"""
     side = window // cell
@@ -499,5 +637,9 @@ def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int 
 
 def load_detector(model_dir: Path, *args: Any, **kwargs: Any) -> PyramidDetector:
     """フォルダにあるモデルに合わせて検知器を作る。"""
-    staged = (Path(model_dir) / "late_f32.xml").exists()
-    return (StagedDetector if staged else PyramidDetector)(Path(model_dir), *args, **kwargs)
+    folder = Path(model_dir)
+    kind = PyramidDetector
+    for candidate, name in ((StagedDetector, "late"), (FocusDetector, "focus")):
+        if (folder / f"{name}_f32.xml").exists():
+            kind = candidate
+    return kind(folder, *args, **kwargs)

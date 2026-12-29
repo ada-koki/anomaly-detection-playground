@@ -94,6 +94,30 @@ class PyramidVitTest(unittest.TestCase):
                 expected = full[number, :, channel].reshape(grid).numpy()
                 self.assertLess(abs(restored - expected).max(), 1e-5)
 
+    def test_focus_model_with_every_window_equals_the_full_model(self) -> None:
+        import torch
+
+        from adbench.pyramid_openvino import from_windows, to_windows
+        from adbench.pyramid_staged import build_focus_vit, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid, image = (32, 48), torch.rand(1, 3, 448, 672)
+        with torch.no_grad():
+            full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image)
+            order = [torch.from_numpy(part) for part in window_order(range(6), 6)]
+            focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image, *order)
+        expected = full[1, :, 3].reshape(grid).numpy()
+        actual = focus[1, ..., 3].numpy()
+        self.assertLess(abs(from_windows(actual, *grid) - expected).max(), 1e-5)
+        self.assertLess(abs(to_windows(expected) - actual).max(), 1e-5)
+
+    def test_scout_keeps_the_reduction_ratio(self) -> None:
+        from adbench.pyramid_staged import scout_grid
+
+        self.assertEqual(scout_grid((80, 80)), (32, 32))
+        self.assertEqual(scout_grid((144, 192)), (64, 80))
+        self.assertEqual(scout_grid((288, 224)), (112, 96))
+
     def test_staged_model_keeps_the_order_of_chosen_windows(self) -> None:
         from adbench.pyramid_staged import window_order
 
@@ -220,6 +244,34 @@ class PyramidOpenvinoTest(unittest.TestCase):
         models = {
             "early": _to_openvino(early, grid),
             "late": _convert(late, (state, state[:1, :1], *order)),
+            "global": _to_openvino(whole, grid),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name, model in models.items():
+                ov.save_model(model, f"{folder}/{name}_f32.xml")
+            self._check_detector(folder)
+
+    def test_focus_detector_finds_an_obvious_defect(self) -> None:
+        import openvino as ov
+        import torch
+
+        from adbench.pyramid_openvino import _convert, _to_openvino
+        from adbench.pyramid_staged import (
+            ScoutStage,
+            build_focus_vit,
+            build_staged_vit,
+            window_order,
+        )
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid = (32, 32)
+        early, _ = build_staged_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
+        order = [torch.from_numpy(part) for part in window_order([0], 4)]
+        focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        models = {
+            "scout": _to_openvino(ScoutStage(early), grid),
+            "focus": _convert(focus, (torch.rand(1, 3, 448, 448), *order)),
             "global": _to_openvino(whole, grid),
         }
         with tempfile.TemporaryDirectory() as folder:

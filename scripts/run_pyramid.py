@@ -30,8 +30,10 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="OpenVINO モデル（float32 / int8）を作る")
     export.add_argument("--grid", type=int, nargs=2, required=True, metavar=("H", "W"),
                         help="パッチ格子（16 の倍数）。画素数は 14 倍")
-    export.add_argument("--keep", type=float, default=0.4,
-                        help="最後まで計算する窓の割合。1 なら全窓")
+    export.add_argument("--keep", type=float, default=0.2,
+                        help="詳しく計算する窓の割合。1 なら全窓")
+    export.add_argument("--no-scout", action="store_true",
+                        help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")
     export.add_argument("--split", type=int, default=4, help="窓を選ぶ前に全窓で計算するブロック数")
     export.add_argument("--calibration", required=True, help="校正用の良品画像の glob")
     export.add_argument("--calibration-count", type=int, default=30)
@@ -41,6 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--output", type=Path, required=True)
     evaluate.add_argument("--train-limit", type=int, default=0,
                           help="登録に使う良品の枚数（乱数 0 で選ぶ）。0 なら全部")
+    evaluate.add_argument("--align-band", type=float, default=0,
+                          help="細長い部品の向きをそろえ、中央のこの割合の高さだけを検査する（0 なら無効）")
     evaluate.add_argument("--map-size", type=int, default=448)
     bench = commands.add_parser("bench", help="1枚あたりの処理時間を測る")
     bench.add_argument("--image", type=Path, required=True, help="入力サイズへ拡大して使う")
@@ -68,14 +72,30 @@ def _evaluate(args: argparse.Namespace) -> dict:
     if args.train_limit:
         train = random.Random(0).sample(train, min(args.train_limit, len(train)))
     start = time.perf_counter()
-    detector.fit([lambda path=path: cv2.imread(str(path)) for path in train])
+    if args.align_band:
+        from adbench.alignment import align, restore_map
+
+        def load(path: Path):
+            return align(cv2.imread(str(path)), args.align_band)[0]
+    else:
+
+        def load(path: Path):
+            return cv2.imread(str(path))
+
+    detector.fit([lambda path=path: load(path) for path in train])
     fit_seconds = time.perf_counter() - start
 
     size = args.map_size
     names, scores, labels, maps, masks = [], [], [], [], []
     for path in sorted((root / "test").glob("*/*.png")):
         kind = path.parent.name
-        score, grid_map = detector.predict(cv2.imread(str(path)))
+        if args.align_band:
+            image = cv2.imread(str(path))
+            band, matrix = align(image, args.align_band)
+            score, band_map = detector.predict(band)
+            grid_map = restore_map(band_map, matrix, band.shape[:2], image.shape[:2])
+        else:
+            score, grid_map = detector.predict(load(path))
         full = cv2.resize(grid_map, (size, size), interpolation=cv2.INTER_LINEAR)
         maps.append(cv2.GaussianBlur(full, (0, 0), 4.0 * size / 448).reshape(-1))
         names.append(f"{kind}/{path.name}")
@@ -175,6 +195,7 @@ def main() -> int:
             [cv2.imread(path) for path in chosen],
             keep=args.keep,
             split=args.split,
+            scout=not args.no_scout,
         )
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)
