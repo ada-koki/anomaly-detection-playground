@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="詳しく計算する窓の割合。1 なら全窓")
     export.add_argument("--cell", type=int, choices=(4, 8, 16), default=16,
                         help="選ばなかった窓をまとめる区画の一辺（パッチ数）")
-    export.add_argument("--scout-keep", type=float, default=0.75,
+    export.add_argument("--scout-keep", type=float, default=1.0,
                         help="縮小画像で計算する窓の割合。1 なら全部計算する")
     export.add_argument("--no-scout", action="store_true",
                         help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -127,7 +128,7 @@ def export_models(
     keep: float = 0.1,
     split: int = 4,
     scout: bool = True,
-    scout_keep: float = 0.75,
+    scout_keep: float = 1.0,
     cell: int = 16,
 ) -> None:
     """高解像度用と全体用のモデルを float32 / int8 で保存する。
@@ -381,6 +382,9 @@ class PyramidDetector:
     def __post_init__(self) -> None:
         import openvino as ov
 
+        # サーバー用 CPU の行列命令（AMX）を使うと、int8 の特徴が元のモデルからずれる。
+        # 最初のモデルを読み込む前に決めれば効く。利用者の指定があればそれに従う。
+        os.environ.setdefault("ONEDNN_MAX_CPU_ISA", "AVX512_CORE_VNNI")
         self._core = ov.Core()
         self._config = {
             "PERFORMANCE_HINT": "LATENCY",
