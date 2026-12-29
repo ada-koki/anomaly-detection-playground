@@ -49,8 +49,12 @@ def _to_openvino(module: Any, grid: tuple[int, int]) -> Any:
 
 
 def _keep_float(node: Any) -> bool:
-    """量子化から外すノードか。畳み込みと、重みを持たない行列積（Attention）が対象。"""
-    if node.get_type_name() == "Convolution":
+    """量子化から外すノードか。
+
+    畳み込みと、重みを持たない行列積（Attention）のほか、定数の表を引く Gather も外す。
+    参照しない所を -10000 で表すバイアスの表は、8 bit に丸めるとほかの値が 0 になるため。
+    """
+    if node.get_type_name() in {"Convolution", "Gather"}:
         return True
     if node.get_type_name() != "MatMul":
         return False
@@ -123,11 +127,14 @@ def export_models(
     keep: float = 0.1,
     split: int = 4,
     scout: bool = True,
+    cell: int = 4,
 ) -> None:
     """高解像度用と全体用のモデルを float32 / int8 で保存する。
 
     ``keep`` は詳細に計算する窓の割合。1 なら全窓を計算する ``fine`` を作る。
     1 未満なら、窓を選ぶモデルと、選んだ窓だけを計算するモデルの組を作る。
+
+    ``cell`` は、選ばなかった窓を元の大きさのモデルでまとめる区画の一辺（パッチ数）。
 
     - ``scout=True``: 縮小画像を計算する ``scout`` と、選んだ窓を元の大きさで計算する ``focus``
     - ``scout=False``: 元の大きさで ``split`` ブロック計算する ``early`` と、続きの ``late``
@@ -197,11 +204,13 @@ def export_models(
 
         coarse = scout_grid(size)
         look = build_pyramid_vit(vit(dynamic_img_size=True), coarse, out_blocks=FOCUS_BLOCKS)
-        focus = build_focus_vit(vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS)
+        focus = build_focus_vit(
+            vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS, cell=cell
+        )
         windows = focus.late.windows
         order = window_order(range(math.ceil(windows * keep)), windows)
         image = np.zeros((size[0] * PATCH, size[1] * PATCH, 3), np.uint8)
-        inputs = (*split_pixels(image, *order[:2]), *order)
+        inputs = (*split_pixels(image, *order[:2], cell=cell), *order)
         inputs = tuple(torch.from_numpy(part) for part in inputs)
         return _to_openvino(look, coarse), _convert(focus, inputs)
 
@@ -215,7 +224,9 @@ def export_models(
         samples = []
         for image in calibration_images:
             order = window_order(rng.permutation(chosen + rest)[:chosen], chosen + rest)
-            pixels = split_pixels(fit_size(image, CALIBRATION_GRID), *order[:2])
+            pixels = split_pixels(
+                fit_size(image, CALIBRATION_GRID), *order[:2], cell=cell
+            )
             samples.append((*pixels, *order))
         return samples
 
@@ -585,7 +596,8 @@ class FocusDetector(PyramidDetector):
         shape = self._models["scout"].input().shape
         self.grids["scout"] = (shape[2] // PATCH, shape[3] // PATCH)
         self.own = 256
-        self.chosen, rest = (part.shape[0] for part in self._models["focus"].inputs[2:4])
+        _, coarse, chosen, rest = (part.shape[0] for part in self._models["focus"].inputs[:4])
+        self.chosen, self.cell = chosen, 16 // math.isqrt(coarse // rest)
         self.windows = self.chosen + rest
         self._pool = ThreadPoolExecutor(self.threads or None)
 
@@ -618,7 +630,7 @@ class FocusDetector(PyramidDetector):
         from .pyramid_staged import split_pixels, window_order
 
         order = window_order(chosen, self.windows)
-        pixels = split_pixels(image, *order[:2], self._pool)
+        pixels = split_pixels(image, *order[:2], self._pool, self.cell)
         features = self._models["focus"]([*pixels, *order])[0]
         return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
 
@@ -658,7 +670,7 @@ class FocusDetector(PyramidDetector):
         look = self._score("scout", look)
         coarse = look.reshape(self.grids["scout"])
         coarse = cv2.resize(coarse, (cols, rows), interpolation=cv2.INTER_LINEAR)
-        result = to_windows(coarse)
+        result = to_windows(coarse, cell=self.cell)
         spent = {"focus": 0.0, "search_focus": 0.0}
         for group in self.select(coarse):
             features, chosen = self._timed(
@@ -669,7 +681,7 @@ class FocusDetector(PyramidDetector):
                 spent[name] += self.timings[name]
         self.timings.update(spent)
         return {
-            "fine": from_windows(result, rows, cols),
+            "fine": from_windows(result, rows, cols, cell=self.cell),
             "scout": look,
             "global": self._score("global", whole),
         }

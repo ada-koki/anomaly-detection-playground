@@ -179,33 +179,35 @@ class FocusStage(nn.Module):
         )
 
 
-def split_pixels(image: Any, chosen: Any, rest: Any, pool: Any = None) -> tuple[Any, Any]:
+def split_pixels(
+    image: Any, chosen: Any, rest: Any, pool: Any = None, cell: int = 4
+) -> tuple[Any, Any]:
     """格子に合う大きさの uint8 画像から、``FocusStage`` に渡す画素を作る。
 
-    選んだ窓は全パッチの画素を、残りの窓は 4×4 パッチごとに平均した画素を返す。
+    選んだ窓は全パッチの画素を、残りの窓は ``cell`` 四方のパッチごとに平均した画素を返す。
     ``pool`` に ``ThreadPoolExecutor`` を渡すと並列に計算する。
     """
     import numpy as np
 
     size, step = 16 * PATCH, 3 * PATCH
-    cols = image.shape[1] // size
+    cols, side = image.shape[1] // size, 16 // cell
 
     def shrink(top: int) -> Any:
-        rows = image[top : top + size].reshape(4, 4, PATCH, -1)
+        rows = image[top : top + size].reshape(side, cell, PATCH, -1)
         total = rows[:, 0].astype(np.uint16)
-        for number in range(1, 4):
+        for number in range(1, cell):
             total += rows[:, number]
-        parts = total.reshape(4, PATCH, cols * 4, 4, step)
-        total = parts[:, :, :, 0] + parts[:, :, :, 1]
-        total += parts[:, :, :, 2]
-        total += parts[:, :, :, 3]
-        cells = total.reshape(4, PATCH, cols, 4, step).transpose(2, 0, 3, 1, 4)
-        return cells.astype(np.float32).reshape(cols, 16, -1, 1, 1) / 16
+        parts = total.reshape(side, PATCH, cols * side, cell, step)
+        total = parts[:, :, :, 0].copy()
+        for number in range(1, cell):
+            total += parts[:, :, :, number]
+        cells = total.reshape(side, PATCH, cols, side, step).transpose(2, 0, 3, 1, 4)
+        return cells.astype(np.float32).reshape(cols, side * side, -1, 1, 1) / cell**2
 
     def cut(window: int) -> Any:
         top, left = window // cols * size, window % cols * size
         part = image[top : top + size, left : left + size]
-        part = part.reshape(4, 4, PATCH, 4, 4, step).transpose(0, 3, 1, 4, 2, 5)
+        part = part.reshape(side, cell, PATCH, side, cell, step).transpose(0, 3, 1, 4, 2, 5)
         return part.astype(np.float32).reshape(256, -1, 1, 1)
 
     each = map if pool is None else pool.map
@@ -229,8 +231,8 @@ def build_focus_vit(
     out_blocks: tuple[int, ...] = (3, 7, 11),
 ) -> FocusStage:
     """全ブロックで、選んだ窓は詳細に、残りの窓は粗く計算するモデルを作る。"""
-    if (window, cell) != (16, 4):
-        raise ValueError("window は 16、cell は 4 だけに対応しています")
+    if window != 16:
+        raise ValueError("window は 16 だけに対応しています")
     model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
     heads = vit.blocks[0].attn.num_heads
     late = LateStage(model, 0, grid, window, cell, out_blocks, heads)
