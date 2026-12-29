@@ -316,12 +316,26 @@ def usual_distance(distance: Any, index: Any, bank_size: int) -> tuple[Any, Any]
 
 @dataclass
 class PyramidDetector:
-    """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。"""
+    """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。
+
+    次の 3 つは登録後でも変えられる。変えるとスコアの大きさも変わるため、合否の
+    しきい値は良品のスコアから決め直す。
+
+    Attributes:
+        detail: 詳しく見る窓の数を、モデルを作ったときの何倍にするか。大きいほど
+            見落としにくく、遅くなる。``FocusDetector`` だけで有効。
+        score_area: 画像スコアに使う、異常度が高い面積の割合。小さいほど小さな傷が
+            スコアに出やすく、ごみなどにも反応しやすい。
+        fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは全体画像の重み。
+    """
 
     model_dir: Path
     precision: str = "int8"
     bank_size: int = 5000
     threads: int = 0
+    detail: int = 1
+    score_area: float = 0.01
+    fine_weight: float = 0.5
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
 
@@ -452,11 +466,12 @@ class PyramidDetector:
         distances = self._distances(image)
 
         def fuse() -> tuple[float, Any]:
-            maps = [self._to_map(name, value) for name, value in distances.items()]
+            fine, whole = (self._to_map(name, distances[name]) for name in ("fine", "global"))
             size = self.grids["fine"][::-1]
-            resized = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps]
-            result = sum(resized) / len(resized)
-            top = max(1, result.size // 100)
+            whole = cv2.resize(whole, size, interpolation=cv2.INTER_LINEAR)
+            weight = self.fine_weight
+            result = weight * fine + (1 - weight) * whole
+            top = max(1, int(result.size * self.score_area))
             return float(np.partition(result.reshape(-1), -top)[-top:].mean()), result
 
         return self._timed("fuse", fuse)
@@ -587,12 +602,14 @@ class FocusDetector(PyramidDetector):
         ]
         return {"scout": look, "focus": np.concatenate(parts, axis=1), "global": whole}
 
-    def select(self, coarse_map: Any) -> Any:
-        """窓ごとに上位 20 パッチを平均し、大きい順に ``chosen`` 個の窓を選ぶ。"""
+    def select(self, coarse_map: Any) -> list[Any]:
+        """上位 20 パッチの平均が大きい順に、``chosen`` 個ずつ ``detail`` 組の窓を選ぶ。"""
         import numpy as np
 
         top = np.partition(to_windows(coarse_map), -20, axis=1)[:, -20:].mean(axis=1)
-        return np.argsort(-top)[: self.chosen]
+        order = np.argsort(-top)
+        passes = min(max(1, self.detail), math.ceil(self.windows / self.chosen))
+        return np.split(np.concatenate((order, order))[: passes * self.chosen], passes)
 
     def _distances(self, image: Any) -> dict[str, Any]:
         import cv2
@@ -602,11 +619,16 @@ class FocusDetector(PyramidDetector):
         rows, cols = self.grids["fine"]
         coarse = from_windows(self._score("scout", look), *self.grids["scout"])
         coarse = cv2.resize(coarse, (cols, rows), interpolation=cv2.INTER_LINEAR)
-        features, chosen = self._timed(
-            "focus", lambda: self._focus(inputs["fine"], self.select(coarse))
-        )
         result = to_windows(coarse)
-        result[chosen] = self._score("focus", features).reshape(self.chosen, self.own)
+        spent = {"focus": 0.0, "search_focus": 0.0}
+        for group in self.select(coarse):
+            features, chosen = self._timed(
+                "focus", lambda group=group: self._focus(inputs["fine"], group)
+            )
+            result[chosen] = self._score("focus", features).reshape(self.chosen, self.own)
+            for name in spent:
+                spent[name] += self.timings[name]
+        self.timings.update(spent)
         return {"fine": from_windows(result, rows, cols), "global": self._score("global", whole)}
 
 

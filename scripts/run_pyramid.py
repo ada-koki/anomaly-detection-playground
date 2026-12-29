@@ -55,7 +55,20 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--precision", choices=("int8", "f32"), default="int8")
         command.add_argument("--threads", type=int, default=0)
         command.add_argument("--bank-size", type=int, default=5000)
+        command.add_argument("--detail", type=int, default=1,
+                             help="詳しく見る窓の数を何倍にするか。大きいほど細かい傷に強く、遅い")
+        command.add_argument("--score-area", type=float, default=0.01,
+                             help="スコアに使う面積の割合。小さいほど小さな傷に敏感")
+        command.add_argument("--fine-weight", type=float, default=0.5,
+                             help="細かく見た結果の重み（0〜1）")
     return parser
+
+
+TUNING = ("detail", "score_area", "fine_weight")
+
+
+def _tuning(args: argparse.Namespace) -> dict:
+    return {name: getattr(args, name) for name in TUNING}
 
 
 def _evaluate(args: argparse.Namespace) -> dict:
@@ -67,7 +80,7 @@ def _evaluate(args: argparse.Namespace) -> dict:
     from adbench.raw_eval import binary_auroc_from_values, pixel_auroc_from_arrays
 
     root = args.dataset_root / args.category
-    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads, **_tuning(args))
     train = sorted((root / "train" / "good").glob("*.png"))
     if args.train_limit:
         train = random.Random(0).sample(train, min(args.train_limit, len(train)))
@@ -118,6 +131,7 @@ def _evaluate(args: argparse.Namespace) -> dict:
         "precision": args.precision,
         "models": args.models.name,
         "bank_size": args.bank_size,
+        **_tuning(args),
         "train_images": len(train),
         "test_images": len(labels),
         "image_AUROC": binary_auroc_from_values(scores, labels),
@@ -145,7 +159,7 @@ def _bench(args: argparse.Namespace) -> dict:
 
     from adbench.pyramid_openvino import PATCH, load_detector
 
-    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads, **_tuning(args))
     rows, cols = detector.grids["fine"]
     image = cv2.resize(cv2.imread(str(args.image)), (cols * PATCH, rows * PATCH))
     rng = np.random.default_rng(0)
@@ -168,6 +182,7 @@ def _bench(args: argparse.Namespace) -> dict:
         "input": [rows * PATCH, cols * PATCH],
         "threads": args.threads,
         "bank_size": args.bank_size,
+        **_tuning(args),
         "seconds_median": round(statistics.median(totals), 3),
         "seconds_max": round(max(totals), 3),
         "stages_median": {

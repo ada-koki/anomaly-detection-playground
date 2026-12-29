@@ -279,6 +279,25 @@ class PyramidOpenvinoTest(unittest.TestCase):
                 ov.save_model(model, f"{folder}/{name}_f32.xml")
             self._check_detector(folder)
 
+    def test_focus_selection_follows_detail(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from adbench.pyramid_openvino import FocusDetector
+
+        coarse = np.zeros((48, 64), dtype=np.float32)
+        coarse[20:28, 20:28] = 5  # 窓 5
+        coarse[40:46, 50:60] = 3  # 窓 11
+
+        def chosen(detail):
+            detector = SimpleNamespace(windows=12, chosen=2, detail=detail)
+            return [group.tolist() for group in FocusDetector.select(detector, coarse)]
+
+        self.assertEqual(chosen(1), [[5, 11]])
+        self.assertEqual(len(chosen(3)), 3)
+        self.assertEqual(sorted(sum(chosen(99), [])), list(range(12)))
+
     def test_usual_distance_is_learned_per_reference(self) -> None:
         import numpy as np
 
