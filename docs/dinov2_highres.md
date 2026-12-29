@@ -46,8 +46,7 @@ python scripts/run_pyramid.py eval --models artifacts/g80x80 \
 ```
 
 選ばなかった窓をまとめる細かさは `export --cell` で変えられます（既定の 16 は窓ごとに 1 つ、4 なら 4×4 パッチごと）。
-`export --scout-keep 0.75` とすると、縮小画像でも怪しい窓だけを計算します。約 1 割速くなりますが、小さい欠陥の
-見逃しが増えたため、既定では使いません。
+縮小画像の計算を減らしてさらに速くする方法は、[再学習した重みを使う](#再学習した重みを使う)にまとめています。
 
 `export --keep 1` とすると、窓を選ばず全体を最後まで計算するモデルになります。`--no-scout` は縮小画像を使わず、
 元の大きさの前半 `--split` ブロックで窓を選ぶモデル（以前の構成）を作ります。
@@ -64,6 +63,32 @@ score, heatmap = detector.predict(cv2.imread("sample.png"))
 ```
 
 `score` は良品の平均からの離れ具合（標準偏差の単位）です。合否のしきい値は、良品のスコアの分布を見て決めます。
+
+## 再学習した重みを使う
+
+縮小画像の計算（しくみの 2）は、後半の 8 ブロックで怪しい区画だけを細かく計算すると速くなります。
+448px の結果と 4 ブロック目の特徴から良品との違いが大きい区画（4×4 パッチ）を 15% 選び、残りは区画ごとの平均 1 つで計算します。
+
+元の DINOv2 は、粗い所と細かい所が混ざった入力を学習していません。そこで、混ざった入力でも元の DINOv2 と同じ特徴を
+出すように、後半の 8 ブロックだけを再学習します。欠陥の画像やラベルは要りません。
+
+```bash
+# 4 コアの CPU で 40 分。--images を複数回指定すると、同じ割合で混ぜる
+python scripts/train_mixed_vit.py --images 'photos/*.jpg' --images 'VisA/*/train/good/*.JPG' \
+    --minutes 40 --output artifacts/mixed_vit.pt
+
+python scripts/run_pyramid.py export --grid 144 192 --scout-weights artifacts/mixed_vit.pt \
+    --calibration 'datasets/MVTecAD/*/train/good/*.png' --models artifacts/g144x192_mixed
+```
+
+`eval` と `bench` の使い方は変わりません。選ぶ割合は `export --scout-keep` で変えられます。`--scout-weights` を付けずに
+`--scout-keep 0.15` だけを指定すると、元の DINOv2 の重みのまま同じ計算をします。
+
+5M で 24%、12M で 11% 速くなります。MVTec AD の見逃しは、誤検出 5% では 34 件のまま変わらず、誤検出ゼロでは 75 件から 89 件に
+増えました。欠陥の位置の精度（AUPRO）も 96.7 から 95.5 に下がります
+（[検証記録](verification/dinov2_highres.md#再学習した重みを使う構成)）。精度を優先するときは、既定のモデルを使ってください。
+
+重みは約 88MB あるため、リポジトリには入れていません。学習に使う画像のライセンスは用途に合うものを選んでください。
 
 ## 調節用のパラメータ
 
