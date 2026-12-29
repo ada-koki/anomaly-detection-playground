@@ -123,6 +123,40 @@ class LateStage(nn.Module):
         return torch.stack(outputs)
 
 
+class FocusStage(nn.Module):
+    """画像から、選んだ窓だけを最初のブロックから詳細に計算する。"""
+
+    def __init__(self, model: Any, late: LateStage) -> None:
+        super().__init__()
+        self.model = model
+        self.late = late
+
+    def forward(self, image: Any, chosen: Any, rest: Any, inverse: Any) -> Any:
+        x = self.model.to_windows(self.model.patch(image)) + self.model.position
+        return self.late(x, self.model.cls, chosen, rest, inverse)
+
+
+def scout_grid(grid: tuple[int, int], whole: int = 32, window: int = 16) -> tuple[int, int]:
+    """窓を選ぶための縮小画像の格子。元の大きさと全体画像 ``whole`` の、ちょうど中間（相乗平均）。"""
+    rows, cols = (max(2, round(math.sqrt(side * whole) / window)) * window for side in grid)
+    return rows, cols
+
+
+def build_focus_vit(
+    vit: Any,
+    grid: tuple[int, int],
+    *,
+    window: int = 16,
+    cell: int = 4,
+    out_blocks: tuple[int, ...] = (3, 7, 11),
+) -> FocusStage:
+    """全ブロックで、選んだ窓は詳細に、残りの窓は粗く計算するモデルを作る。"""
+    model = build_pyramid_vit(vit, grid, window=window, cell=cell, out_blocks=out_blocks)
+    heads = vit.blocks[0].attn.num_heads
+    late = LateStage(model, 0, grid, window, cell, out_blocks, heads)
+    return FocusStage(model, late).eval()
+
+
 def build_staged_vit(
     vit: Any,
     grid: tuple[int, int],

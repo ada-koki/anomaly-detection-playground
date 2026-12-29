@@ -17,7 +17,7 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
     from timm.models.vision_transformer import VisionTransformer
 
     torch.manual_seed(0)
-    return VisionTransformer(
+    vit = VisionTransformer(
         img_size=img_size,
         patch_size=14,
         embed_dim=24,
@@ -26,7 +26,10 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
         num_classes=0,
         init_values=1.0,
         dynamic_img_size=True,
-    ).eval()
+    )
+    # 初期値のままだと、画像の違いが位置埋め込みに埋もれて欠陥を見分けられない。
+    vit.patch_embed.proj.weight.data *= 20
+    return vit.eval()
 
 
 @unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
@@ -93,6 +96,30 @@ class PyramidVitTest(unittest.TestCase):
                 restored = from_windows(staged[number, ..., channel].numpy(), *grid)
                 expected = full[number, :, channel].reshape(grid).numpy()
                 self.assertLess(abs(restored - expected).max(), 1e-5)
+
+    def test_focus_model_with_every_window_equals_the_full_model(self) -> None:
+        import torch
+
+        from adbench.pyramid_openvino import from_windows, to_windows
+        from adbench.pyramid_staged import build_focus_vit, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid, image = (32, 48), torch.rand(1, 3, 448, 672)
+        with torch.no_grad():
+            full = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image)
+            order = [torch.from_numpy(part) for part in window_order(range(6), 6)]
+            focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))(image, *order)
+        expected = full[1, :, 3].reshape(grid).numpy()
+        actual = focus[1, ..., 3].numpy()
+        self.assertLess(abs(from_windows(actual, *grid) - expected).max(), 1e-5)
+        self.assertLess(abs(to_windows(expected) - actual).max(), 1e-5)
+
+    def test_scout_size_is_between_the_fine_and_whole_images(self) -> None:
+        from adbench.pyramid_staged import scout_grid
+
+        self.assertEqual(scout_grid((80, 80)), (48, 48))
+        self.assertEqual(scout_grid((144, 192)), (64, 80))
+        self.assertEqual(scout_grid((288, 224)), (96, 80))
 
     def test_staged_model_keeps_the_order_of_chosen_windows(self) -> None:
         from adbench.pyramid_staged import window_order
@@ -174,17 +201,18 @@ class PyramidOpenvinoTest(unittest.TestCase):
 
         rng = np.random.default_rng(0)
 
-        def good():
-            return rng.integers(110, 130, (448, 448, 3), dtype=np.uint8)
-
+        # fit が画像を読む回数に結果が左右されないよう、先に作っておく。
+        *images, normal_image, broken = (
+            rng.integers(110, 130, (448, 448, 3), dtype=np.uint8) for _ in range(8)
+        )
+        good = [lambda image=image: image for image in images]
         detector = load_detector(Path(folder), "f32", bank_size=200, threads=2)
         with self.assertRaises(RuntimeError):
-            detector.predict(good())
+            detector.predict(normal_image)
         with self.assertRaises(ValueError):
-            detector.fit([good])
-        detector.fit([good] * 6)
-        normal, _ = detector.predict(good())
-        broken = good()
+            detector.fit(good[:1])
+        detector.fit(good)
+        normal, _ = detector.predict(normal_image)
         broken[200:280, 60:140] = (255, 0, 0)
         score, heat = detector.predict(broken)
         self.assertGreater(score, normal)
@@ -226,6 +254,69 @@ class PyramidOpenvinoTest(unittest.TestCase):
             for name, model in models.items():
                 ov.save_model(model, f"{folder}/{name}_f32.xml")
             self._check_detector(folder)
+
+    def test_focus_detector_finds_an_obvious_defect(self) -> None:
+        import openvino as ov
+        import torch
+
+        from adbench.pyramid_openvino import _convert, _to_openvino
+        from adbench.pyramid_staged import build_focus_vit, window_order
+        from adbench.pyramid_vit import build_pyramid_vit
+
+        grid = (32, 32)
+        order = [torch.from_numpy(part) for part in window_order([0], 4)]
+        focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
+        models = {
+            "scout": _to_openvino(whole, grid),
+            "focus": _convert(focus, (torch.rand(1, 3, 448, 448), *order)),
+            "global": _to_openvino(whole, grid),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name, model in models.items():
+                ov.save_model(model, f"{folder}/{name}_f32.xml")
+            self._check_detector(folder)
+
+    def test_top_means_follow_the_area(self) -> None:
+        import numpy as np
+
+        from adbench.pyramid_openvino import top_means
+
+        values = np.arange(100, dtype=np.float32).reshape(10, 10)
+        self.assertEqual(top_means(values, (0.001, 0.02, 0.1)).tolist(), [99, 98.5, 94.5])
+
+    def test_focus_selection_follows_detail(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from adbench.pyramid_openvino import FocusDetector
+
+        coarse = np.zeros((48, 64), dtype=np.float32)
+        coarse[20:28, 20:28] = 5  # 窓 5
+        coarse[40:46, 50:60] = 3  # 窓 11
+
+        def chosen(detail):
+            detector = SimpleNamespace(windows=12, chosen=2, detail=detail)
+            return [group.tolist() for group in FocusDetector.select(detector, coarse)]
+
+        self.assertEqual(chosen(1), [[5, 11]])
+        self.assertEqual(len(chosen(3)), 3)
+        self.assertEqual(sorted(sum(chosen(99), [])), list(range(12)))
+
+    def test_usual_distance_is_learned_per_reference(self) -> None:
+        import numpy as np
+
+        from adbench.pyramid_openvino import usual_distance
+
+        rng = np.random.default_rng(0)
+        index = np.repeat([[0, 1]], 5000, axis=1).reshape(1, -1)
+        distance = np.where(index == 0, 0.1, 0.4) + rng.normal(scale=0.01, size=index.shape)
+        mean, std = usual_distance(distance, index, 3)
+        np.testing.assert_allclose(mean[0], [0.1, 0.4, 0.25], atol=0.01)
+        # 良品が 1 つも来なかった見本は、全体の値をそのまま使う。
+        self.assertAlmostEqual(float(std[0, 2]), float(distance.std()), places=4)
+        self.assertLess(std[0, 0], std[0, 2])
 
     def test_k_center_keeps_rare_samples(self) -> None:
         import numpy as np

@@ -1,0 +1,79 @@
+condition,detail,score_area,category,image_AUROC,missed_at_zero_false_alarm,missed_at_5pct_false_alarm,defects_outside_chosen_windows
+mid_and_global,,0.01,candle,0.9659,68,16,
+mid_and_global,,0.01,capsules,0.9588,77,23,
+mid_and_global,,0.01,macaroni1,0.8752,97,47,
+mid_and_global,,0.01,macaroni2,0.7506,98,90,
+mid_and_global,,0.01,pcb1,0.9455,90,25,
+mid_and_global,,0.01,pcb3,0.9738,39,15,
+mid_and_global,,0.003,candle,0.9629,56,14,
+mid_and_global,,0.003,capsules,0.963,71,24,
+mid_and_global,,0.003,macaroni1,0.9035,90,44,
+mid_and_global,,0.003,macaroni2,0.7775,99,71,
+mid_and_global,,0.003,pcb1,0.9399,99,33,
+mid_and_global,,0.003,pcb3,0.9793,21,10,
+mid_and_global,,0.003 0.01,candle,0.964,66,17,
+mid_and_global,,0.003 0.01,capsules,0.964,75,24,
+mid_and_global,,0.003 0.01,macaroni1,0.897,93,50,
+mid_and_global,,0.003 0.01,macaroni2,0.7693,98,71,
+mid_and_global,,0.003 0.01,pcb1,0.9439,95,32,
+mid_and_global,,0.003 0.01,pcb3,0.9775,28,13,
+three_scales,1,0.01,candle,0.9706,61,14,1
+three_scales,1,0.01,capsules,0.9658,79,14,6
+three_scales,1,0.01,macaroni1,0.869,99,54,10
+three_scales,1,0.01,macaroni2,0.7586,94,74,15
+three_scales,1,0.01,pcb1,0.9532,88,23,3
+three_scales,1,0.01,pcb3,0.9739,32,17,7
+three_scales,1,0.003,candle,0.9689,44,15,1
+three_scales,1,0.003,capsules,0.9713,76,13,6
+three_scales,1,0.003,macaroni1,0.9045,95,54,10
+three_scales,1,0.003,macaroni2,0.8065,88,63,15
+three_scales,1,0.003,pcb1,0.949,96,29,3
+three_scales,1,0.003,pcb3,0.9788,17,14,7
+three_scales,1,0.003 0.01,candle,0.97,56,13,1
+three_scales,1,0.003 0.01,capsules,0.971,77,10,6
+three_scales,1,0.003 0.01,macaroni1,0.8932,97,48,10
+three_scales,1,0.003 0.01,macaroni2,0.7907,82,66,15
+three_scales,1,0.003 0.01,pcb1,0.9516,93,24,3
+three_scales,1,0.003 0.01,pcb3,0.9784,21,14,7
+three_scales,2,0.01,candle,0.9707,61,13,0
+three_scales,2,0.01,capsules,0.9662,79,14,1
+three_scales,2,0.01,macaroni1,0.8679,99,55,0
+three_scales,2,0.01,macaroni2,0.7606,93,74,3
+three_scales,2,0.01,pcb1,0.9532,88,23,1
+three_scales,2,0.01,pcb3,0.9737,35,19,0
+three_scales,2,0.003,candle,0.9684,45,15,0
+three_scales,2,0.003,capsules,0.9703,76,12,1
+three_scales,2,0.003,macaroni1,0.9015,95,54,0
+three_scales,2,0.003,macaroni2,0.8117,88,61,3
+three_scales,2,0.003,pcb1,0.9484,96,28,1
+three_scales,2,0.003,pcb3,0.9774,17,14,0
+three_scales,2,0.003 0.01,candle,0.9697,56,14,0
+three_scales,2,0.003 0.01,capsules,0.9695,77,11,1
+three_scales,2,0.003 0.01,macaroni1,0.8919,97,49,0
+three_scales,2,0.003 0.01,macaroni2,0.792,83,66,3
+three_scales,2,0.003 0.01,pcb1,0.9515,93,24,1
+three_scales,2,0.003 0.01,pcb3,0.9783,22,15,0
+three_scales,4,0.01,candle,0.9704,61,15,0
+three_scales,4,0.01,capsules,0.9655,79,15,0
+three_scales,4,0.01,macaroni1,0.8688,99,56,0
+three_scales,4,0.01,macaroni2,0.7617,93,75,0
+three_scales,4,0.01,pcb1,0.9526,88,23,0
+three_scales,4,0.01,pcb3,0.9734,36,17,0
+three_scales,4,0.003,candle,0.9676,45,16,0
+three_scales,4,0.003,capsules,0.969,76,13,0
+three_scales,4,0.003,macaroni1,0.9022,95,54,0
+three_scales,4,0.003,macaroni2,0.8115,88,63,0
+three_scales,4,0.003,pcb1,0.9478,96,28,0
+three_scales,4,0.003,pcb3,0.9783,17,14,0
+three_scales,4,0.003 0.01,candle,0.9694,56,13,0
+three_scales,4,0.003 0.01,capsules,0.9687,77,13,0
+three_scales,4,0.003 0.01,macaroni1,0.8925,97,50,0
+three_scales,4,0.003 0.01,macaroni2,0.7941,84,66,0
+three_scales,4,0.003 0.01,pcb1,0.9509,93,24,0
+three_scales,4,0.003 0.01,pcb3,0.9776,22,15,0
+global_only,,0.01,candle,0.95,54,29,
+global_only,,0.01,capsules,0.9427,73,21,
+global_only,,0.01,macaroni1,0.8464,89,66,
+global_only,,0.01,macaroni2,0.758,94,69,
+global_only,,0.01,pcb1,0.9387,92,27,
+global_only,,0.01,pcb3,0.9565,76,23,

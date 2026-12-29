@@ -4,7 +4,8 @@
 
 - 高解像度の特徴だけでは大域的な異常（部品の入れ違いなど）に弱くなるため、
   448px に縮小した全体画像の特徴（通常の Attention）を必ず併用する。
-- ブロック 10 と 12（1 始まり）の距離を、良品で標準化してから平均する。
+- ブロックごと（全体画像は 10・12、縮小画像と元の大きさは 4・8・12。1 始まり）の
+  距離を、良品で標準化してから平均する。
 - 良品のメモリバンクは k-center で代表点に絞る。
 """
 
@@ -20,7 +21,11 @@ from typing import Any, ClassVar
 PATCH = 14
 GLOBAL_GRID = (32, 32)
 OUT_BLOCKS = (9, 11)
+FOCUS_BLOCKS = (3, 7, 11)
 MAX_CANDIDATES = 40_000
+PRIOR_PATCHES = 20
+# 良品の登録で、1 つの窓を合計で何枚分計算するか。
+WINDOW_VIEWS = 40
 CALIBRATION_GRID = (80, 80)
 
 
@@ -113,13 +118,17 @@ def export_models(
     calibration_images: Sequence[Any],
     *,
     encoder: str = "vit_small_patch14_dinov2",
-    keep: float = 0.4,
+    keep: float = 0.1,
     split: int = 4,
+    scout: bool = True,
 ) -> None:
     """高解像度用と全体用のモデルを float32 / int8 で保存する。
 
-    ``keep`` は最後のブロックまで計算する窓の割合。1 なら全窓を計算する
-    ``fine`` を、1 未満なら前段 ``early``（``split`` ブロック）と後段 ``late`` を作る。
+    ``keep`` は詳細に計算する窓の割合。1 なら全窓を計算する ``fine`` を作る。
+    1 未満なら、窓を選ぶモデルと、選んだ窓だけを計算するモデルの組を作る。
+
+    - ``scout=True``: 縮小画像を計算する ``scout`` と、選んだ窓を元の大きさで計算する ``focus``
+    - ``scout=False``: 元の大きさで ``split`` ブロック計算する ``early`` と、続きの ``late``
     """
     import openvino as ov
     import timm
@@ -179,9 +188,47 @@ def export_models(
             samples.append((state.copy(), cls.copy(), *order))
         return samples
 
+    def focused(size: tuple[int, int]) -> tuple[Any, Any]:
+        from .pyramid_staged import (
+            build_focus_vit,
+            scout_grid,
+            window_order,
+        )
+
+        coarse = scout_grid(size)
+        look = build_pyramid_vit(vit(dynamic_img_size=True), coarse, out_blocks=FOCUS_BLOCKS)
+        focus = build_focus_vit(vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS)
+        windows = focus.late.windows
+        order = window_order(range(math.ceil(windows * keep)), windows)
+        image = torch.rand(1, 3, size[0] * PATCH, size[1] * PATCH)
+        inputs = (image, *(torch.from_numpy(part) for part in order))
+        return _to_openvino(look, coarse), _convert(focus, inputs)
+
+    def focus_samples(focus: Any, images: list[Any]) -> list[Any]:
+        import numpy as np
+
+        from .pyramid_staged import window_order
+
+        rng = np.random.default_rng(0)
+        chosen, rest = focus.input(1).shape[0], focus.input(2).shape[0]
+        windows = chosen + rest
+        return [
+            (image, *window_order(rng.permutation(windows)[:chosen], windows))
+            for image in images
+        ]
+
     small_images = calibration(CALIBRATION_GRID)
     models: dict[str, Any] = {}
-    if keep < 1:
+    if keep < 1 and scout:
+        from .pyramid_staged import scout_grid
+
+        look, focus = focused(CALIBRATION_GRID)
+        look_large, focus_large = focused(grid)
+        pairs = {
+            "scout": (look, look_large, calibration(scout_grid(CALIBRATION_GRID))),
+            "focus": (focus, focus_large, focus_samples(focus, small_images)),
+        }
+    elif keep < 1:
         early, late = staged(CALIBRATION_GRID)
         early_large, late_large = staged(grid)
         pairs = {
@@ -244,14 +291,53 @@ def k_center(features: Any, count: int, seed: int = 0) -> Any:
     return features[chosen]
 
 
+def usual_distance(distance: Any, index: Any, bank_size: int) -> tuple[Any, Any]:
+    """見本 1 点ごとに、良品のパッチが普段どれだけ離れているか（平均, 標準偏差）を求める。
+
+    もともとばらつきの大きい見た目（印字や反射など）に近いパッチを、異常と間違えにくく
+    するために使う。該当するパッチが少ない見本は、全体の値へ寄せる。
+
+    Args:
+        distance: 見本に使っていない良品の距離 ``(ブロック, パッチ)``。
+        index: 最も近い見本の番号。形は ``distance`` と同じ。
+    """
+    import numpy as np
+
+    means, stds = [], []
+    for values, nearest in zip(distance.astype(np.float64), index, strict=True):
+        count = np.bincount(nearest, minlength=bank_size) + PRIOR_PATCHES
+        total = np.bincount(nearest, values, bank_size) + PRIOR_PATCHES * values.mean()
+        mean = total / count
+        squared = np.bincount(nearest, (values - mean[nearest]) ** 2, bank_size)
+        means.append(mean)
+        stds.append(np.sqrt((squared + PRIOR_PATCHES * values.var()) / count))
+    return np.stack(means).astype(np.float32), np.stack(stds).astype(np.float32)
+
+
 @dataclass
 class PyramidDetector:
-    """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。"""
+    """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。
+
+    次の 3 つは登録後でも変えられる。変えるとスコアの大きさも変わるため、合否の
+    しきい値は良品のスコアから決め直す。
+
+    Attributes:
+        detail: 詳しく見る窓の数を、モデルを作ったときの何倍にするか。大きいほど
+            見落としにくく、遅くなる。``FocusDetector`` だけで有効。
+        score_area: 画像スコアに使う、異常度が高い面積の割合。複数あれば、面積ごとの
+            平均をさらに平均する。小さいほど小さな傷がスコアに出やすく、ごみなどにも
+            反応しやすい。
+        fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは縮小した
+            画像の重みで、複数あれば等分する。
+    """
 
     model_dir: Path
     precision: str = "int8"
     bank_size: int = 5000
     threads: int = 0
+    detail: int = 1
+    score_area: tuple[float, ...] = (0.003, 0.01)
+    fine_weight: float = 0.5
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
 
@@ -269,7 +355,7 @@ class PyramidDetector:
         for name in self.model_names:
             path = Path(self.model_dir) / f"{name}_{self.precision}.xml"
             self._models[name] = self._core.compile_model(str(path), "CPU", self._config)
-        shape = self._models[self.model_names[0]].input().shape
+        shape = self._models[self.model_names[0]].inputs[0].shape
         self.grids = {
             "fine": (shape[2] // PATCH, shape[3] // PATCH),
             "global": GLOBAL_GRID,
@@ -294,7 +380,7 @@ class PyramidDetector:
         }
 
     def _build_search(self, bank: Any, patches: int) -> Any:
-        """``1 - max(q・bank)`` を返す小さな OpenVINO モデルを作る。"""
+        """最も近い見本との距離と、その見本の番号を返す小さな OpenVINO モデルを作る。"""
         import numpy as np
         import openvino as ov
         from openvino import opset13 as op
@@ -311,13 +397,14 @@ class PyramidDetector:
 
             left, right = fake(left, limit), fake(right, limit)
         similarity = op.matmul(left, right, False, True)
-        best = op.reduce_max(similarity, op.constant(np.array([2])), False)
-        distance = op.subtract(op.constant(np.float32(1.0)), best)
-        model = ov.Model([distance], [query])
+        best = op.topk(similarity, op.constant(np.int64(1)), 2, "max", "none", "i32")
+        axis = op.constant(np.array([2]))
+        distance = op.subtract(op.constant(np.float32(1.0)), op.squeeze(best.output(0), axis))
+        model = ov.Model([distance, op.squeeze(best.output(1), axis)], [query])
         return self._core.compile_model(model, "CPU", self._config)
 
     def fit(self, images: Sequence[Callable[[], Any]], per_image: int = 1000) -> None:
-        """良品画像から見本を作る。5枚に1枚は、先に標準化の値を決めるために使う。
+        """良品画像から見本を作る。5枚に1枚は見本に使わず、普段の距離を測るために使う。
 
         Args:
             images: 呼ぶと BGR uint8 画像を返す関数の列（2枚以上）。
@@ -328,91 +415,75 @@ class PyramidDetector:
         if len(images) < 2:
             raise ValueError("良品画像は2枚以上必要です")
         rng = np.random.default_rng(0)
+        held_out = len(images[1::5])
         candidates: dict[str, list[Any]] = {}
-
-        def sample(features: dict[str, Any]) -> None:
-            for name, value in features.items():
+        for number, load in enumerate(images):
+            if number % 5 == 1:
+                continue
+            for name, value in self._training_features(load(), rng, len(images) - held_out).items():
                 rows = rng.permutation(value.shape[1])[:per_image]
                 candidates.setdefault(name, []).append(value[:, rows].copy())
-
-        def build_banks() -> None:
-            for name, parts in candidates.items():
-                merged = np.concatenate(parts, axis=1)
-                keep = rng.permutation(merged.shape[1])[:MAX_CANDIDATES]
-                merged = merged[:, keep]
-                bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
-                self._search[name] = self._build_search(bank, self._query_patches(name))
-
-        for number, load in enumerate(images):
-            if number % 5 != 1:
-                sample(self._training_features(load(), rng))
-        build_banks()
-        distances: dict[str, list[Any]] = {name: [] for name in candidates}
+        for name, parts in candidates.items():
+            merged = np.concatenate(parts, axis=1)
+            merged = merged[:, rng.permutation(merged.shape[1])[:MAX_CANDIDATES]]
+            bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
+            self._search[name] = self._build_search(bank, self._query_patches(name))
+        nearest: dict[str, list[Any]] = {name: [] for name in candidates}
         for load in images[1::5]:
-            features = self._training_features(load(), rng)
-            for name, value in features.items():
-                distances[name].append(self._all_distances(name, value))
-            sample(features)
-        for name, values in distances.items():
-            stacked = np.stack(values)
-            self._stats[name] = (
-                stacked.mean(axis=(0, 2), keepdims=True)[0],
-                stacked.std(axis=(0, 2), keepdims=True)[0],
-            )
-        # 標準化の値が決まったら、取り分けた画像も見本に加える。
-        build_banks()
-
-    def _all_distances(self, name: str, features: Any) -> Any:
-        """検索モデルの入力の長さごとに区切って、全パッチの距離を求める。"""
-        import numpy as np
-
-        size = self._query_patches(name)
-        starts = range(0, features.shape[1], size)
-        parts = [self._search[name](features[:, i : i + size])[0].copy() for i in starts]
-        return np.concatenate(parts, axis=1)
+            for name, value in self._training_features(load(), rng, held_out).items():
+                size = self._query_patches(name)
+                for start in range(0, value.shape[1], size):
+                    found = self._search[name](value[:, start : start + size])
+                    nearest[name].append((found[0].copy(), found[1].copy()))
+        for name, parts in nearest.items():
+            distance, index = (np.concatenate(part, axis=1) for part in zip(*parts, strict=True))
+            self._stats[name] = usual_distance(distance, index, self.bank_size)
 
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
 
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
         return self.features(image)
 
+    def _score(self, name: str, features: Any) -> Any:
+        """各パッチが普段の良品からどれだけ離れているかを、ブロック間で平均して返す。"""
+        import numpy as np
+
+        def run() -> Any:
+            distance, index = self._search[name](features).values()
+            mean, std = (np.take_along_axis(part, index, axis=1) for part in self._stats[name])
+            return ((distance - mean) / std).mean(axis=0).astype(np.float32)
+
+        return self._timed(f"search_{name}", run)
+
     def _distances(self, image: Any) -> dict[str, Any]:
-        return {
-            name: self._timed(
-                f"search_{name}", lambda name=name, value=value: self._search[name](value)[0]
-            ).copy()
-            for name, value in self.features(image).items()
-        }
+        return {name: self._score(name, value) for name, value in self.features(image).items()}
 
     def predict(self, image: Any) -> tuple[float, Any]:
         """``(画像スコア, パッチ格子の異常マップ)`` を返す。"""
-        import cv2
-        import numpy as np
-
         if not self._search:
             raise RuntimeError("先に fit で良品を登録してください")
         distances = self._distances(image)
 
-        def fuse() -> tuple[float, Any]:
-            maps = [self._to_map(name, value) for name, value in distances.items()]
-            size = self.grids["fine"][::-1]
-            resized = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps]
-            result = sum(resized) / len(resized)
-            top = max(1, result.size // 100)
-            return float(np.partition(result.reshape(-1), -top)[-top:].mean()), result
+        def score() -> tuple[float, Any]:
+            result = self._fuse(distances)
+            return float(top_means(result, self.score_area).mean()), result
 
-        return self._timed("fuse", fuse)
+        return self._timed("fuse", score)
 
-    def _normalised(self, name: str, distance: Any) -> Any:
-        """良品の平均と標準偏差でそろえ、ブロック間で平均する。"""
-        import numpy as np
+    def _fuse(self, distances: dict[str, Any]) -> Any:
+        """縮尺ごとの異常マップを、元の大きさの格子にそろえて平均する。"""
+        import cv2
 
-        mean, std = self._stats[name]
-        return ((distance - mean) / std).mean(axis=0).astype(np.float32)
+        maps = {name: self._to_map(name, value) for name, value in distances.items()}
+        fine = maps.pop("fine")
+        size = self.grids["fine"][::-1]
+        shrunk = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps.values()]
+        weight = self.fine_weight
+        return weight * fine + (1 - weight) * sum(shrunk) / len(shrunk)
 
-    def _to_map(self, name: str, distance: Any) -> Any:
-        return self._normalised(name, distance).reshape(self.grids[name])
+    def _to_map(self, name: str, score: Any) -> Any:
+        return score.reshape(self.grids[name])
 
 
 @dataclass
@@ -452,15 +523,15 @@ class StagedDetector(PyramidDetector):
         features = self._models["late"]([state, cls, *order])[0]
         return features.reshape(features.shape[0], -1, self.dim), order[0]
 
-    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
         """全窓を一度は選ぶように、後段を何度か計算する。"""
         import numpy as np
 
         early, state, cls, whole = self._early(image)
-        order = rng.permutation(self.windows)
-        passes = math.ceil(self.windows / self.chosen)
-        padded = np.concatenate((order, order))[: passes * self.chosen]
-        late = [self._late(state, cls, part)[0].copy() for part in np.split(padded, passes)]
+        late = [
+            self._late(state, cls, chosen)[0].copy()
+            for chosen in window_passes(self.windows, self.chosen, rng)
+        ]
         return {"early": early, "late": np.concatenate(late, axis=1), "global": whole}
 
     def select(self, early_scores: Any) -> Any:
@@ -472,21 +543,141 @@ class StagedDetector(PyramidDetector):
 
     def _distances(self, image: Any) -> dict[str, Any]:
         early, state, cls, whole = self._early(image)
-        near = self._timed("search_early", lambda: self._search["early"](early)[0])
-        result = self._normalised("early", near).reshape(self.windows, self.own)
+        result = self._score("early", early).reshape(self.windows, self.own)
         features, chosen = self._timed(
             "late", lambda: self._late(state, cls, self.select(result))
         )
-        late = self._timed("search_late", lambda: self._search["late"](features)[0])
-        result[chosen] = self._normalised("late", late).reshape(self.chosen, self.own)
-        whole = self._timed("search_global", lambda: self._search["global"](whole)[0])
-        return {"fine": result, "global": whole.copy()}
+        result[chosen] = self._score("late", features).reshape(self.chosen, self.own)
+        return {"fine": result, "global": self._score("global", whole)}
 
-    def _to_map(self, name: str, distance: Any) -> Any:
+    def _to_map(self, name: str, score: Any) -> Any:
         if name != "fine":
-            return super()._to_map(name, distance)
+            return super()._to_map(name, score)
         rows, cols = self.grids["fine"]
-        return from_windows(distance, rows, cols)
+        return from_windows(score, rows, cols)
+
+
+@dataclass
+class FocusDetector(PyramidDetector):
+    """縮小画像で良品と違う窓を選び、その窓だけを元の大きさで詳しく計算する検知器。
+
+    選ばなかった窓の異常度には、縮小画像で求めた値を使う。縮小画像の異常マップは、
+    元の大きさと全体画像の中間の縮尺として最後の平均にも加える。
+    """
+
+    fine_weight: float = 1 / 3
+
+    model_names: ClassVar[tuple[str, ...]] = ("focus", "scout", "global")
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        shape = self._models["scout"].input().shape
+        self.grids["scout"] = (shape[2] // PATCH, shape[3] // PATCH)
+        inputs = self._models["focus"].inputs
+        self.own = 256
+        self.chosen = inputs[1].shape[0]
+        self.windows = self.chosen + inputs[2].shape[0]
+
+    def _query_patches(self, name: str) -> int:
+        return self.chosen * self.own if name == "focus" else super()._query_patches(name)
+
+    def _inputs(self, image: Any) -> dict[str, Any]:
+        return self._timed(
+            "preprocess",
+            lambda: {name: preprocess(image, grid) for name, grid in self.grids.items()},
+        )
+
+    def _coarse(self, inputs: dict[str, Any]) -> tuple[Any, Any]:
+        look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
+        whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
+        return look, whole
+
+    def _focus(self, image: Any, chosen: Any) -> tuple[Any, Any]:
+        from .pyramid_staged import window_order
+
+        order = window_order(chosen, self.windows)
+        features = self._models["focus"]([image, *order])[0]
+        return features.reshape(features.shape[0], -1, features.shape[-1]), order[0]
+
+    def _training_features(self, image: Any, rng: Any, images: int) -> dict[str, Any]:
+        """窓の組を変えて、詳しい計算を何度か行う。
+
+        良品が ``images`` 枚あるとき、どの窓もその全体で平均 ``WINDOW_VIEWS`` 回以上
+        選ばれる回数にする。枚数が少なければ、1 枚ごとに全窓を計算する。
+        """
+        import numpy as np
+
+        inputs = self._inputs(image)
+        look, whole = self._coarse(inputs)
+        parts = [
+            self._focus(inputs["fine"], chosen)[0].copy()
+            for chosen in window_passes(self.windows, self.chosen, rng)[
+                : math.ceil(WINDOW_VIEWS * self.windows / (images * self.chosen))
+            ]
+        ]
+        return {"scout": look, "focus": np.concatenate(parts, axis=1), "global": whole}
+
+    def select(self, coarse_map: Any) -> list[Any]:
+        """上位 20 パッチの平均が大きい順に、``chosen`` 個ずつ ``detail`` 組の窓を選ぶ。"""
+        import numpy as np
+
+        top = np.partition(to_windows(coarse_map), -20, axis=1)[:, -20:].mean(axis=1)
+        order = np.argsort(-top)
+        passes = min(max(1, self.detail), math.ceil(self.windows / self.chosen))
+        return np.split(np.concatenate((order, order))[: passes * self.chosen], passes)
+
+    def _distances(self, image: Any) -> dict[str, Any]:
+        import cv2
+
+        inputs = self._inputs(image)
+        look, whole = self._coarse(inputs)
+        rows, cols = self.grids["fine"]
+        look = self._score("scout", look)
+        coarse = look.reshape(self.grids["scout"])
+        coarse = cv2.resize(coarse, (cols, rows), interpolation=cv2.INTER_LINEAR)
+        result = to_windows(coarse)
+        spent = {"focus": 0.0, "search_focus": 0.0}
+        for group in self.select(coarse):
+            features, chosen = self._timed(
+                "focus", lambda group=group: self._focus(inputs["fine"], group)
+            )
+            result[chosen] = self._score("focus", features).reshape(self.chosen, self.own)
+            for name in spent:
+                spent[name] += self.timings[name]
+        self.timings.update(spent)
+        return {
+            "fine": from_windows(result, rows, cols),
+            "scout": look,
+            "global": self._score("global", whole),
+        }
+
+
+def top_means(anomaly_map: Any, areas: Sequence[float]) -> Any:
+    """異常度の高い順に ``areas`` の割合だけ取り、それぞれの平均を返す。"""
+    import numpy as np
+
+    values = anomaly_map.reshape(-1)
+    counts = [max(1, int(values.size * area)) for area in areas]
+    top = np.sort(np.partition(values, -max(counts))[-max(counts) :])
+    return np.array([top[-count:].mean() for count in counts])
+
+
+def window_passes(windows: int, chosen: int, rng: Any) -> list[Any]:
+    """全窓をどれかの回で必ず選ぶように、``chosen`` 個ずつの組へ分ける。"""
+    import numpy as np
+
+    order = rng.permutation(windows)
+    passes = math.ceil(windows / chosen)
+    padded = np.concatenate((order, order))[: passes * chosen]
+    return np.split(padded, passes)
+
+
+def to_windows(grid: Any, window: int = 16, cell: int = 4) -> Any:
+    """格子 ``(縦, 横)`` を、窓の順に並んだ ``(窓, 窓内パッチ)`` へ並べ替える。"""
+    rows, cols = grid.shape
+    side = window // cell
+    parts = grid.reshape(rows // window, side, cell, cols // window, side, cell)
+    return parts.transpose(0, 3, 1, 4, 2, 5).reshape(-1, window * window).copy()
 
 
 def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int = 4) -> Any:
@@ -498,5 +689,9 @@ def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int 
 
 def load_detector(model_dir: Path, *args: Any, **kwargs: Any) -> PyramidDetector:
     """フォルダにあるモデルに合わせて検知器を作る。"""
-    staged = (Path(model_dir) / "late_f32.xml").exists()
-    return (StagedDetector if staged else PyramidDetector)(Path(model_dir), *args, **kwargs)
+    folder = Path(model_dir)
+    kind = PyramidDetector
+    for candidate, name in ((StagedDetector, "late"), (FocusDetector, "focus")):
+        if (folder / f"{name}_f32.xml").exists():
+            kind = candidate
+    return kind(folder, *args, **kwargs)

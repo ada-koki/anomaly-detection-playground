@@ -30,15 +30,22 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="OpenVINO モデル（float32 / int8）を作る")
     export.add_argument("--grid", type=int, nargs=2, required=True, metavar=("H", "W"),
                         help="パッチ格子（16 の倍数）。画素数は 14 倍")
-    export.add_argument("--keep", type=float, default=0.4,
-                        help="最後まで計算する窓の割合。1 なら全窓")
-    export.add_argument("--split", type=int, default=4, help="窓を選ぶ前に全窓で計算するブロック数")
+    export.add_argument("--keep", type=float, default=0.1,
+                        help="詳しく計算する窓の割合。1 なら全窓")
+    export.add_argument("--no-scout", action="store_true",
+                        help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")
+    export.add_argument("--split", type=int, default=4, 
+                        help="--no-scout のとき、窓を選ぶ前に全窓で計算するブロック数")
     export.add_argument("--calibration", required=True, help="校正用の良品画像の glob")
     export.add_argument("--calibration-count", type=int, default=30)
     evaluate = commands.add_parser("eval", help="MVTec 形式のカテゴリで精度を測る")
     evaluate.add_argument("--dataset-root", type=Path, required=True)
     evaluate.add_argument("--category", required=True)
     evaluate.add_argument("--output", type=Path, required=True)
+    evaluate.add_argument("--train-limit", type=int, default=0,
+                          help="登録に使う良品の枚数（乱数 0 で選ぶ）。0 なら全部")
+    evaluate.add_argument("--align-band", type=float, default=0,
+                          help="細長い部品の向きをそろえ、中央のこの割合の高さだけを検査する（0 なら無効）")
     evaluate.add_argument("--map-size", type=int, default=448)
     bench = commands.add_parser("bench", help="1枚あたりの処理時間を測る")
     bench.add_argument("--image", type=Path, required=True, help="入力サイズへ拡大して使う")
@@ -49,7 +56,20 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--precision", choices=("int8", "f32"), default="int8")
         command.add_argument("--threads", type=int, default=0)
         command.add_argument("--bank-size", type=int, default=5000)
+        command.add_argument("--detail", type=int, default=1,
+                             help="詳しく見る窓の数を何倍にするか。大きいほど細かい傷に強く、遅い")
+        command.add_argument("--score-area", type=float, nargs="+", default=[0.003, 0.01],
+                             help="スコアに使う面積の割合（複数可）。小さいほど小さな傷に敏感")
+        command.add_argument("--fine-weight", type=float,
+                             help="細かく見た結果の重み（0〜1）。省くとモデルの既定値")
     return parser
+
+
+TUNING = ("detail", "score_area", "fine_weight")
+
+
+def _tuning(args: argparse.Namespace) -> dict:
+    return {name: getattr(args, name) for name in TUNING if getattr(args, name) is not None}
 
 
 def _evaluate(args: argparse.Namespace) -> dict:
@@ -61,17 +81,35 @@ def _evaluate(args: argparse.Namespace) -> dict:
     from adbench.raw_eval import binary_auroc_from_values, pixel_auroc_from_arrays
 
     root = args.dataset_root / args.category
-    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads, **_tuning(args))
     train = sorted((root / "train" / "good").glob("*.png"))
+    if args.train_limit:
+        train = random.Random(0).sample(train, min(args.train_limit, len(train)))
     start = time.perf_counter()
-    detector.fit([lambda path=path: cv2.imread(str(path)) for path in train])
+    if args.align_band:
+        from adbench.alignment import align, restore_map
+
+        def load(path: Path):
+            return align(cv2.imread(str(path)), args.align_band)[0]
+    else:
+
+        def load(path: Path):
+            return cv2.imread(str(path))
+
+    detector.fit([lambda path=path: load(path) for path in train])
     fit_seconds = time.perf_counter() - start
 
     size = args.map_size
     names, scores, labels, maps, masks = [], [], [], [], []
     for path in sorted((root / "test").glob("*/*.png")):
         kind = path.parent.name
-        score, grid_map = detector.predict(cv2.imread(str(path)))
+        if args.align_band:
+            image = cv2.imread(str(path))
+            band, matrix = align(image, args.align_band)
+            score, band_map = detector.predict(band)
+            grid_map = restore_map(band_map, matrix, band.shape[:2], image.shape[:2])
+        else:
+            score, grid_map = detector.predict(load(path))
         full = cv2.resize(grid_map, (size, size), interpolation=cv2.INTER_LINEAR)
         maps.append(cv2.GaussianBlur(full, (0, 0), 4.0 * size / 448).reshape(-1))
         names.append(f"{kind}/{path.name}")
@@ -94,6 +132,7 @@ def _evaluate(args: argparse.Namespace) -> dict:
         "precision": args.precision,
         "models": args.models.name,
         "bank_size": args.bank_size,
+        **_tuning(args),
         "train_images": len(train),
         "test_images": len(labels),
         "image_AUROC": binary_auroc_from_values(scores, labels),
@@ -121,7 +160,7 @@ def _bench(args: argparse.Namespace) -> dict:
 
     from adbench.pyramid_openvino import PATCH, load_detector
 
-    detector = load_detector(args.models, args.precision, args.bank_size, args.threads)
+    detector = load_detector(args.models, args.precision, args.bank_size, args.threads, **_tuning(args))
     rows, cols = detector.grids["fine"]
     image = cv2.resize(cv2.imread(str(args.image)), (cols * PATCH, rows * PATCH))
     rng = np.random.default_rng(0)
@@ -144,6 +183,7 @@ def _bench(args: argparse.Namespace) -> dict:
         "input": [rows * PATCH, cols * PATCH],
         "threads": args.threads,
         "bank_size": args.bank_size,
+        **_tuning(args),
         "seconds_median": round(statistics.median(totals), 3),
         "seconds_max": round(max(totals), 3),
         "stages_median": {
@@ -171,6 +211,7 @@ def main() -> int:
             [cv2.imread(path) for path in chosen],
             keep=args.keep,
             split=args.split,
+            scout=not args.no_scout,
         )
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)
