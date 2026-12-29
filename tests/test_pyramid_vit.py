@@ -32,13 +32,13 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
     return vit.eval()
 
 
-@unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
 def _picture(height: int, width: int):
     import numpy as np
 
     return np.random.default_rng(0).integers(0, 256, (height, width, 3), dtype=np.uint8)
 
 
+@unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
 class PyramidVitTest(unittest.TestCase):
     def test_every_patch_is_counted_exactly_once(self) -> None:
         from adbench.pyramid_vit import MASKED, neighbour_tables
