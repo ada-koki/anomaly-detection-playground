@@ -28,6 +28,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from adbench.anomaly_dino import DEFAULT_ENCODER, make_anomaly_dino
 from adbench.devices import (
     EXECUTION_MODE_EXTERNAL_CHECKPOINT_UNKNOWN_TRAIN_DEVICE,
     build_provenance,
@@ -39,6 +40,7 @@ from adbench.devices import (
     read_provenance,
     write_provenance,
 )
+from adbench.hierarchical_attention import HierarchicalConfig
 from adbench.interference import (
     measure_with_interference_check,
     thresholds_from_dict,
@@ -104,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--category", default="bottle")
     parser.add_argument(
         "--model",
-        choices=("padim", "patchcore", "efficient_ad"),
+        choices=("padim", "patchcore", "efficient_ad", "anomaly_dino"),
         default="padim",
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
@@ -321,6 +323,41 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="engine.test後の生スコア評価（raw_score_metrics）を行わない",
     )
+    parser.add_argument(
+        "--dino-bf16",
+        action="store_true",
+        help="AnomalyDINO の特徴抽出と近傍候補の絞り込みを bfloat16 で行う（高速化）",
+    )
+    parser.add_argument(
+        "--dino-bank-ratio",
+        type=float,
+        default=1.0,
+        help="AnomalyDINO のメモリバンクを無作為に間引いて残す割合（高速化、既定 1.0）",
+    )
+    parser.add_argument(
+        "--dino-hierarchical-attention",
+        type=int,
+        nargs=3,
+        metavar=("WINDOW", "HALO", "STRIDE"),
+        default=None,
+        help=(
+            "AnomalyDINO の Attention を階層化する（高速化、近似）。単位はパッチ。例: 16 8 4"
+        ),
+    )
+    parser.add_argument(
+        "--dino-tile-patches",
+        type=int,
+        default=None,
+        help="AnomalyDINO の特徴抽出を、このパッチ数四方のタイルに分割して行う（例: 37 = 518px）",
+    )
+    parser.add_argument(
+        "--raw-metrics-only",
+        action="store_true",
+        help=(
+            "検証・engine.test・レイテンシ計測を省き、生スコアの指標（raw_score_metrics）"
+            "だけを計算する。閾値に依存しない論文比較用。test の推論が1回で済む"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("results"))
     return parser
 
@@ -386,6 +423,11 @@ def _resolve_args(
     args.layers = list(model_config.layers) if model_config.layers is not None else None
     args.coreset_sampling_ratio = model_config.coreset_sampling_ratio
     args.num_neighbors = model_config.num_neighbors
+    if args.model == "anomaly_dino":
+        args.backbone = args.backbone or DEFAULT_ENCODER
+        args.num_neighbors = args.num_neighbors or 1
+        args.keep_aspect = bool(model_config.keep_aspect)
+        args.masking = args.category in (model_config.masking_categories or ())
 
     if args.model == "efficient_ad":
         args.efficientad_model_size = (
@@ -501,9 +543,9 @@ def _validate_tiling_args(args: argparse.Namespace, parser: argparse.ArgumentPar
         if getattr(args, "tile_stride", None) is not None:
             parser.error("--tile-stride は --tile-size と一緒に指定してください")
         return
-    if args.model == "efficient_ad":
+    if args.model in ("efficient_ad", "anomaly_dino"):
         parser.error(
-            "EfficientAD の torch model には tiler 属性が無いため、タイル推論は "
+            "EfficientAD / AnomalyDINO には tiler 属性が無いため、タイル推論は "
             "PaDiM/PatchCore のみ対応です"
         )
     config = build_tiling_config(args)
@@ -587,6 +629,44 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 "計測に含めないため、ImageNette (imagenette2) を事前に配置してください。"
                 "取得手順は docs/efficientad.md を参照してください。"
             )
+
+    if args.model == "anomaly_dino":
+        if args.checkpoint is not None or args.save_checkpoint is not None:
+            parser.error("AnomalyDINO は --checkpoint / --save-checkpoint に未対応です")
+        if args.layers or args.coreset_sampling_ratio is not None:
+            parser.error("AnomalyDINO では --layers / --coreset-sampling-ratio を指定できません")
+        if not 0 < args.dino_bank_ratio <= 1:
+            parser.error("--dino-bank-ratio には0より大きく1以下の値を指定してください")
+        if args.dino_bf16 and args.num_neighbors != 1:
+            parser.error("--dino-bf16 は num_neighbors=1 のみ対応です")
+        if args.dino_hierarchical_attention is not None:
+            try:
+                HierarchicalConfig(*args.dino_hierarchical_attention)
+            except ValueError as error:
+                parser.error(f"--dino-hierarchical-attention が不正です: {error}")
+            if args.dino_tile_patches is not None:
+                parser.error(
+                    "--dino-hierarchical-attention と --dino-tile-patches は併用できません"
+                )
+        if args.dino_tile_patches is not None and args.dino_tile_patches < 1:
+            parser.error("--dino-tile-patches には1以上を指定してください")
+    elif (
+        args.dino_bf16
+        or args.dino_bank_ratio != 1
+        or args.dino_hierarchical_attention
+        or args.dino_tile_patches is not None
+    ):
+        parser.error("--dino-* は AnomalyDINO でのみ指定できます")
+
+    if args.raw_metrics_only:
+        if args.skip_raw_eval:
+            parser.error("--raw-metrics-only と --skip-raw-eval は同時に指定できません")
+        if args.model == "efficient_ad" or args.checkpoint or args.save_checkpoint:
+            parser.error(
+                "--raw-metrics-only は EfficientAD / --checkpoint / --save-checkpoint と"
+                "併用できません（検証集合の統計が必要なため）"
+            )
+        args.skip_latency = True
 
     if args.checkpoint is not None:
         if not args.checkpoint.is_file():
@@ -813,6 +893,23 @@ def _record_patchcore_mitigation(
 
 
 def _create_model(args: argparse.Namespace) -> Any:
+    if args.model == "anomaly_dino":
+        return make_anomaly_dino(
+            image_size=args.image_size,
+            keep_aspect=args.keep_aspect,
+            encoder_name=args.backbone,
+            num_neighbours=args.num_neighbors,
+            masking=args.masking,
+            bf16=args.dino_bf16,
+            bank_ratio=args.dino_bank_ratio,
+            tile_patches=args.dino_tile_patches,
+            attention=(
+                HierarchicalConfig(*args.dino_hierarchical_attention)
+                if args.dino_hierarchical_attention
+                else None
+            ),
+        )
+
     from anomalib.models import EfficientAd, Padim, Patchcore
 
     model_cls = {
@@ -1492,6 +1589,8 @@ def _run_stages(
     }
     if args.model == "efficient_ad" and args.max_steps != -1:
         engine_kwargs["max_steps"] = args.max_steps
+    if args.raw_metrics_only:
+        engine_kwargs["limit_val_batches"] = 0
     engine = Engine(**engine_kwargs)
 
     fit_seconds: float | None = None
@@ -1537,6 +1636,19 @@ def _run_stages(
         memory["train_peak_rss_mib_sampled"] = fit_memory["peak_rss_mib"]
         if args.model == "patchcore":
             _record_patchcore_mitigation(args, model, report)
+        elif args.model == "anomaly_dino":
+            bank = model.model.memory_bank
+            report["model_specific"] = {
+                "encoder": args.backbone,
+                "num_neighbours": args.num_neighbors,
+                "keep_aspect": args.keep_aspect,
+                "masking": args.masking,
+                "memory_bank_shape": list(bank.shape),
+                "bf16": args.dino_bf16,
+                "bank_ratio": args.dino_bank_ratio,
+                "hierarchical_attention": args.dino_hierarchical_attention,
+                "tile_patches": args.dino_tile_patches,
+            }
 
         # 学習直後の実デバイスを観測する（意図しないフォールバック検知）。
         observed_train = _observe_model_device(model)
@@ -1627,13 +1739,20 @@ def _run_stages(
 
     with sampled_rss(DEFAULT_SAMPLING_INTERVAL_S) as test_memory:
         test_start = time.perf_counter()
-        test_metrics = engine.test(model=model, datamodule=datamodule)
+        if args.raw_metrics_only:
+            datamodule.setup("test")
+            test_metrics = None
+        else:
+            test_metrics = engine.test(model=model, datamodule=datamodule)
         test_seconds = time.perf_counter() - test_start
     memory["test_peak_rss_mib_sampled"] = test_memory["peak_rss_mib"]
 
     report.update(
         {
-            "test_stage_seconds": round(test_seconds, 3),
+            "raw_metrics_only": args.raw_metrics_only,
+            "test_stage_seconds": (
+                None if args.raw_metrics_only else round(test_seconds, 3)
+            ),
             "test_metrics": json_safe(test_metrics),
         }
     )

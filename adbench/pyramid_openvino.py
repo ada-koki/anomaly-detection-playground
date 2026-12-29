@@ -1,0 +1,502 @@
+"""3 段階 Attention ViT の OpenVINO 変換・int8 量子化と、異常検知器。
+
+精度の要点（検証記録 dinov2_highres を参照）:
+
+- 高解像度の特徴だけでは大域的な異常（部品の入れ違いなど）に弱くなるため、
+  448px に縮小した全体画像の特徴（通常の Attention）を必ず併用する。
+- ブロック 10 と 12（1 始まり）の距離を、良品で標準化してから平均する。
+- 良品のメモリバンクは k-center で代表点に絞る。
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, ClassVar
+
+PATCH = 14
+GLOBAL_GRID = (32, 32)
+OUT_BLOCKS = (9, 11)
+MAX_CANDIDATES = 40_000
+CALIBRATION_GRID = (80, 80)
+
+
+def _convert(module: Any, inputs: tuple[Any, ...]) -> Any:
+    import openvino as ov
+    import torch
+
+    with torch.no_grad():
+        exported = torch.export.export(module, inputs, strict=False)
+    model = ov.convert_model(exported)
+    model.reshape({number: list(value.shape) for number, value in enumerate(inputs)})
+    return model
+
+
+def _to_openvino(module: Any, grid: tuple[int, int]) -> Any:
+    import torch
+
+    return _convert(module, (torch.rand(1, 3, grid[0] * PATCH, grid[1] * PATCH),))
+
+
+def _keep_float(node: Any) -> bool:
+    """量子化から外すノードか。畳み込みと、重みを持たない行列積（Attention）が対象。"""
+    if node.get_type_name() == "Convolution":
+        return True
+    if node.get_type_name() != "MatMul":
+        return False
+    source = node.input_value(1).get_node()
+    while source.get_type_name() in {"Convert", "Transpose", "Reshape", "Multiply"}:
+        source = source.input_value(0).get_node()
+    return source.get_type_name() != "Constant"
+
+
+def _quantize(model: Any, samples: Sequence[Any]) -> Any:
+    import nncf
+    from nncf.quantization.advanced_parameters import AdvancedQuantizationParameters
+
+    ignored = [node.get_friendly_name() for node in model.get_ops() if _keep_float(node)]
+    return nncf.quantize(
+        model,
+        nncf.Dataset(list(samples)),
+        model_type=nncf.ModelType.TRANSFORMER,
+        subset_size=len(samples),
+        ignored_scope=nncf.IgnoredScope(names=ignored),
+        # バイアス補正はこの構造では効果がなく、計算だけが重い。
+        advanced_parameters=AdvancedQuantizationParameters(disable_bias_correction=True),
+    )
+
+
+def transfer_quantization(small: Any, small_int8: Any, large: Any) -> Any:
+    """小さい格子で求めた量子化を、同じ構造の大きい格子のモデルへ移す。
+
+    格子によって変わる定数（位置埋め込み・参照表・reshape の形）だけを入れ替える。
+    大きい格子で直接量子化すると、統計収集に数十 GB のメモリが要るため。
+    """
+    import numpy as np
+    import openvino as ov
+    from openvino import opset13
+
+    def constants(model: Any) -> list[Any]:
+        return [n for n in model.get_ordered_ops() if n.get_type_name() == "Constant"]
+
+    # 定数の名前は変換のたびに変わりうるので、2つの変換結果は並び順で対応づける。
+    before, after = small.get_ordered_ops(), large.get_ordered_ops()
+    if [node.get_type_name() for node in before] != [node.get_type_name() for node in after]:
+        raise ValueError("2つのモデルの構造が一致しません")
+    result = small_int8.clone()
+    current = {node.get_friendly_name(): node for node in result.get_ops()}
+    for old_node, new_node in zip(constants(small), constants(large), strict=True):
+        old, new = old_node.get_data(), new_node.get_data()
+        if old.shape == new.shape and np.array_equal(old, new):
+            continue
+        replacement = opset13.constant(new, dtype=old_node.get_element_type())
+        # 量子化の過程で等しい定数は 1 つにまとめられるため、使う側の入力ごとに差し替える。
+        for target in old_node.output(0).get_target_inputs():
+            name = target.get_node().get_friendly_name()
+            if name not in current:
+                raise ValueError(f"量子化済みモデルに演算 {name} が見つかりません")
+            current[name].input(target.get_index()).replace_source_output(
+                replacement.output(0)
+            )
+    for parameter, reference in zip(result.get_parameters(), large.inputs, strict=True):
+        parameter.set_partial_shape(ov.PartialShape(list(reference.shape)))
+    result.validate_nodes_and_infer_types()
+    return result
+
+
+def export_models(
+    output: Path,
+    grid: tuple[int, int],
+    calibration_images: Sequence[Any],
+    *,
+    encoder: str = "vit_small_patch14_dinov2",
+    keep: float = 0.4,
+    split: int = 4,
+) -> None:
+    """高解像度用と全体用のモデルを float32 / int8 で保存する。
+
+    ``keep`` は最後のブロックまで計算する窓の割合。1 なら全窓を計算する
+    ``fine`` を、1 未満なら前段 ``early``（``split`` ブロック）と後段 ``late`` を作る。
+    """
+    import openvino as ov
+    import timm
+    import torch
+    from torch import nn
+    from torch.nn import functional as F  # noqa: N812
+
+    from .pyramid_vit import build_pyramid_vit
+
+    def vit(**kwargs: Any) -> Any:
+        return timm.create_model(encoder, pretrained=True, **kwargs).eval()
+
+    class GlobalViT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vit = vit(img_size=GLOBAL_GRID[0] * PATCH)
+
+        def forward(self, image: Any) -> Any:
+            features = self.vit.forward_intermediates(
+                image,
+                indices=list(OUT_BLOCKS),
+                norm=True,
+                output_fmt="NLC",
+                intermediates_only=True,
+            )
+            return F.normalize(torch.cat(features, dim=0), dim=-1)
+
+    output.mkdir(parents=True, exist_ok=True)
+
+    def calibration(size: tuple[int, int]) -> list[Any]:
+        return [preprocess(image, size) for image in calibration_images]
+
+    def staged(size: tuple[int, int]) -> tuple[Any, Any]:
+        from .pyramid_staged import build_staged_vit, window_order
+
+        early, late = build_staged_vit(
+            vit(dynamic_img_size=True), size, split=split, out_blocks=OUT_BLOCKS
+        )
+        windows = late.windows
+        order = window_order(range(math.ceil(windows * keep)), windows)
+        state = torch.rand(windows, late.own, early.model.norm.normalized_shape[0])
+        inputs = (state, state[:1, :1], *(torch.from_numpy(part) for part in order))
+        return _to_openvino(early, size), _convert(late, inputs)
+
+    def late_samples(early: Any, late: Any, images: list[Any]) -> list[Any]:
+        import numpy as np
+
+        from .pyramid_staged import window_order
+
+        compiled = ov.compile_model(early, "CPU")
+        rng = np.random.default_rng(0)
+        windows, chosen = late.input(0).shape[0], late.input(2).shape[0]
+        samples = []
+        for image in images:
+            _, state, cls = compiled(image).values()
+            order = window_order(rng.permutation(windows)[:chosen], windows)
+            samples.append((state.copy(), cls.copy(), *order))
+        return samples
+
+    small_images = calibration(CALIBRATION_GRID)
+    models: dict[str, Any] = {}
+    if keep < 1:
+        early, late = staged(CALIBRATION_GRID)
+        early_large, late_large = staged(grid)
+        pairs = {
+            "early": (early, early_large, small_images),
+            "late": (late, late_large, late_samples(early, late, small_images)),
+        }
+    else:
+        fine, fine_large = (
+            _to_openvino(build_pyramid_vit(vit(dynamic_img_size=True), size), size)
+            for size in (CALIBRATION_GRID, grid)
+        )
+        pairs = {"fine": (fine, fine_large, small_images)}
+    for name, (small, large, samples) in pairs.items():
+        models[f"{name}_f32"] = large
+        models[f"{name}_int8"] = transfer_quantization(small, _quantize(small, samples), large)
+    whole = _to_openvino(GlobalViT().eval(), GLOBAL_GRID)
+    models["global_f32"] = whole
+    models["global_int8"] = _quantize(whole, calibration(GLOBAL_GRID))
+    for name, model in models.items():
+        ov.save_model(model, str(output / f"{name}.xml"), compress_to_fp16=False)
+
+
+def preprocess(image: Any, grid: tuple[int, int]) -> Any:
+    """BGR uint8 画像を、格子に合う大きさの正規化済み入力へ変換する。"""
+    import cv2
+    import numpy as np
+
+    size = (grid[1] * PATCH, grid[0] * PATCH)
+    shrink = size[1] < image.shape[0]
+    if (image.shape[1], image.shape[0]) != size:
+        image = cv2.resize(
+            image, size, interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC
+        )
+    # blobFromImage は float32 への変換・BGR→RGB・CHW 化をまとめて行う。
+    blob = cv2.dnn.blobFromImage(image, 1 / 255.0, swapRB=True)
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+    blob -= mean
+    blob /= std
+    return blob
+
+
+def k_center(features: Any, count: int, seed: int = 0) -> Any:
+    """無作為射影した空間の貪欲 k-center で代表点を選ぶ。"""
+    import numpy as np
+
+    if len(features) <= count:
+        return features
+    rng = np.random.default_rng(seed)
+    projected = features @ rng.normal(size=(features.shape[1], 64)).astype(np.float32) / 8
+    norms = (projected**2).sum(1)
+    chosen = [int(rng.integers(len(features)))]
+    distance = np.full(len(features), np.inf, dtype=np.float32)
+    for _ in range(count - 1):
+        last = chosen[-1]
+        # ||x - c||^2 を行列積で求める（要素ごとの差を取るより大幅に速い）。
+        to_last = norms + norms[last] - 2 * (projected @ projected[last])
+        np.minimum(distance, to_last, out=distance)
+        chosen.append(int(distance.argmax()))
+    return features[chosen]
+
+
+@dataclass
+class PyramidDetector:
+    """良品だけで登録し、画像ごとの異常マップとスコアを返す検知器。"""
+
+    model_dir: Path
+    precision: str = "int8"
+    bank_size: int = 5000
+    threads: int = 0
+    timings: dict[str, float] = field(default_factory=dict)
+    model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
+
+    def __post_init__(self) -> None:
+        import openvino as ov
+
+        self._core = ov.Core()
+        self._config = {
+            "PERFORMANCE_HINT": "LATENCY",
+            "INFERENCE_PRECISION_HINT": "f32",
+        }
+        if self.threads:
+            self._config["INFERENCE_NUM_THREADS"] = self.threads
+        self._models = {}
+        for name in self.model_names:
+            path = Path(self.model_dir) / f"{name}_{self.precision}.xml"
+            self._models[name] = self._core.compile_model(str(path), "CPU", self._config)
+        shape = self._models[self.model_names[0]].input().shape
+        self.grids = {
+            "fine": (shape[2] // PATCH, shape[3] // PATCH),
+            "global": GLOBAL_GRID,
+        }
+        self._search: dict[str, Any] = {}
+        self._stats: dict[str, Any] = {}
+
+    def _timed(self, name: str, function: Callable[[], Any]) -> Any:
+        start = time.perf_counter()
+        result = function()
+        self.timings[name] = time.perf_counter() - start
+        return result
+
+    def features(self, image: Any) -> dict[str, Any]:
+        inputs = self._timed(
+            "preprocess",
+            lambda: {name: preprocess(image, grid) for name, grid in self.grids.items()},
+        )
+        return {
+            name: self._timed(name, lambda name=name: self._models[name](inputs[name])[0])
+            for name in self.grids
+        }
+
+    def _build_search(self, bank: Any, patches: int) -> Any:
+        """``1 - max(q・bank)`` を返す小さな OpenVINO モデルを作る。"""
+        import numpy as np
+        import openvino as ov
+        from openvino import opset13 as op
+
+        layers, _, dim = bank.shape
+        query = op.parameter([layers, patches, dim], np.float32)
+        left, right = query, op.constant(bank.astype(np.float32))
+        if self.precision == "int8":
+            limit = float(np.abs(bank).max())
+
+            def fake(node: Any, bound: float) -> Any:
+                low, high = np.float32(-bound), np.float32(bound)
+                return op.fake_quantize(node, low, high, low, high, 255)
+
+            left, right = fake(left, limit), fake(right, limit)
+        similarity = op.matmul(left, right, False, True)
+        best = op.reduce_max(similarity, op.constant(np.array([2])), False)
+        distance = op.subtract(op.constant(np.float32(1.0)), best)
+        model = ov.Model([distance], [query])
+        return self._core.compile_model(model, "CPU", self._config)
+
+    def fit(self, images: Sequence[Callable[[], Any]], per_image: int = 1000) -> None:
+        """良品画像から見本を作る。5枚に1枚は、先に標準化の値を決めるために使う。
+
+        Args:
+            images: 呼ぶと BGR uint8 画像を返す関数の列（2枚以上）。
+            per_image: 1画像・1ブロックから候補に取るパッチ数。
+        """
+        import numpy as np
+
+        if len(images) < 2:
+            raise ValueError("良品画像は2枚以上必要です")
+        rng = np.random.default_rng(0)
+        candidates: dict[str, list[Any]] = {}
+
+        def sample(features: dict[str, Any]) -> None:
+            for name, value in features.items():
+                rows = rng.permutation(value.shape[1])[:per_image]
+                candidates.setdefault(name, []).append(value[:, rows].copy())
+
+        def build_banks() -> None:
+            for name, parts in candidates.items():
+                merged = np.concatenate(parts, axis=1)
+                keep = rng.permutation(merged.shape[1])[:MAX_CANDIDATES]
+                merged = merged[:, keep]
+                bank = np.stack([k_center(layer, self.bank_size) for layer in merged])
+                self._search[name] = self._build_search(bank, self._query_patches(name))
+
+        for number, load in enumerate(images):
+            if number % 5 != 1:
+                sample(self._training_features(load(), rng))
+        build_banks()
+        distances: dict[str, list[Any]] = {name: [] for name in candidates}
+        for load in images[1::5]:
+            features = self._training_features(load(), rng)
+            for name, value in features.items():
+                distances[name].append(self._all_distances(name, value))
+            sample(features)
+        for name, values in distances.items():
+            stacked = np.stack(values)
+            self._stats[name] = (
+                stacked.mean(axis=(0, 2), keepdims=True)[0],
+                stacked.std(axis=(0, 2), keepdims=True)[0],
+            )
+        # 標準化の値が決まったら、取り分けた画像も見本に加える。
+        build_banks()
+
+    def _all_distances(self, name: str, features: Any) -> Any:
+        """検索モデルの入力の長さごとに区切って、全パッチの距離を求める。"""
+        import numpy as np
+
+        size = self._query_patches(name)
+        starts = range(0, features.shape[1], size)
+        parts = [self._search[name](features[:, i : i + size])[0].copy() for i in starts]
+        return np.concatenate(parts, axis=1)
+
+    def _query_patches(self, name: str) -> int:
+        return self.grids[name][0] * self.grids[name][1]
+
+    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+        return self.features(image)
+
+    def _distances(self, image: Any) -> dict[str, Any]:
+        return {
+            name: self._timed(
+                f"search_{name}", lambda name=name, value=value: self._search[name](value)[0]
+            ).copy()
+            for name, value in self.features(image).items()
+        }
+
+    def predict(self, image: Any) -> tuple[float, Any]:
+        """``(画像スコア, パッチ格子の異常マップ)`` を返す。"""
+        import cv2
+        import numpy as np
+
+        if not self._search:
+            raise RuntimeError("先に fit で良品を登録してください")
+        distances = self._distances(image)
+
+        def fuse() -> tuple[float, Any]:
+            maps = [self._to_map(name, value) for name, value in distances.items()]
+            size = self.grids["fine"][::-1]
+            resized = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps]
+            result = sum(resized) / len(resized)
+            top = max(1, result.size // 100)
+            return float(np.partition(result.reshape(-1), -top)[-top:].mean()), result
+
+        return self._timed("fuse", fuse)
+
+    def _normalised(self, name: str, distance: Any) -> Any:
+        """良品の平均と標準偏差でそろえ、ブロック間で平均する。"""
+        import numpy as np
+
+        mean, std = self._stats[name]
+        return ((distance - mean) / std).mean(axis=0).astype(np.float32)
+
+    def _to_map(self, name: str, distance: Any) -> Any:
+        return self._normalised(name, distance).reshape(self.grids[name])
+
+
+@dataclass
+class StagedDetector(PyramidDetector):
+    """前段で良品から遠い窓を選び、その窓だけを最後まで計算する検知器。
+
+    選ばなかった窓の異常度には、前段の特徴で求めた値を使う。
+    """
+
+    model_names: ClassVar[tuple[str, ...]] = ("early", "late", "global")
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        inputs = self._models["late"].inputs
+        self.windows, self.own, self.dim = inputs[0].shape
+        self.chosen = inputs[2].shape[0]
+
+    def _query_patches(self, name: str) -> int:
+        if name == "late":
+            return self.chosen * self.own
+        return super()._query_patches("fine" if name == "early" else name)
+
+    def _early(self, image: Any) -> tuple[Any, Any, Any, Any]:
+        inputs = self._timed(
+            "preprocess",
+            lambda: {name: preprocess(image, grid) for name, grid in self.grids.items()},
+        )
+        early = self._timed("early", lambda: self._models["early"](inputs["fine"]))
+        features, state, cls = early.values()
+        whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
+        return features.reshape(1, -1, self.dim), state, cls, whole
+
+    def _late(self, state: Any, cls: Any, chosen: Any) -> tuple[Any, Any]:
+        from .pyramid_staged import window_order
+
+        order = window_order(chosen, self.windows)
+        features = self._models["late"]([state, cls, *order])[0]
+        return features.reshape(features.shape[0], -1, self.dim), order[0]
+
+    def _training_features(self, image: Any, rng: Any) -> dict[str, Any]:
+        """全窓を一度は選ぶように、後段を何度か計算する。"""
+        import numpy as np
+
+        early, state, cls, whole = self._early(image)
+        order = rng.permutation(self.windows)
+        passes = math.ceil(self.windows / self.chosen)
+        padded = np.concatenate((order, order))[: passes * self.chosen]
+        late = [self._late(state, cls, part)[0].copy() for part in np.split(padded, passes)]
+        return {"early": early, "late": np.concatenate(late, axis=1), "global": whole}
+
+    def select(self, early_scores: Any) -> Any:
+        """窓ごとに上位 5 パッチを平均し、大きい順に ``chosen`` 個の窓を選ぶ。"""
+        import numpy as np
+
+        top = np.partition(early_scores, -5, axis=1)[:, -5:].mean(axis=1)
+        return np.argsort(-top)[: self.chosen]
+
+    def _distances(self, image: Any) -> dict[str, Any]:
+        early, state, cls, whole = self._early(image)
+        near = self._timed("search_early", lambda: self._search["early"](early)[0])
+        result = self._normalised("early", near).reshape(self.windows, self.own)
+        features, chosen = self._timed(
+            "late", lambda: self._late(state, cls, self.select(result))
+        )
+        late = self._timed("search_late", lambda: self._search["late"](features)[0])
+        result[chosen] = self._normalised("late", late).reshape(self.chosen, self.own)
+        whole = self._timed("search_global", lambda: self._search["global"](whole)[0])
+        return {"fine": result, "global": whole.copy()}
+
+    def _to_map(self, name: str, distance: Any) -> Any:
+        if name != "fine":
+            return super()._to_map(name, distance)
+        rows, cols = self.grids["fine"]
+        return from_windows(distance, rows, cols)
+
+
+def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int = 4) -> Any:
+    """窓の順に並んだ ``(窓, 窓内パッチ)`` を、格子 ``(rows, cols)`` へ戻す。"""
+    side = window // cell
+    parts = values.reshape(rows // window, cols // window, side, side, cell, cell)
+    return parts.transpose(0, 2, 4, 1, 3, 5).reshape(rows, cols)
+
+
+def load_detector(model_dir: Path, *args: Any, **kwargs: Any) -> PyramidDetector:
+    """フォルダにあるモデルに合わせて検知器を作る。"""
+    staged = (Path(model_dir) / "late_f32.xml").exists()
+    return (StagedDetector if staged else PyramidDetector)(Path(model_dir), *args, **kwargs)

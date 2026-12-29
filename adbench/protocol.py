@@ -49,7 +49,15 @@ _EFFICIENTAD_MODEL_FIELDS = {
     "max_epochs",
     "max_steps",
 }
-_MODEL_FIELDS = _BASE_MODEL_FIELDS | _EFFICIENTAD_MODEL_FIELDS
+_ANOMALY_DINO_MODEL_FIELDS = {
+    "backbone",
+    "num_neighbors",
+    "keep_aspect",
+    "masking_categories",
+}
+_MODEL_FIELDS = (
+    _BASE_MODEL_FIELDS | _EFFICIENTAD_MODEL_FIELDS | _ANOMALY_DINO_MODEL_FIELDS
+)
 
 VAL_SPLIT_MODE_NONE_REASON = (
     "val_split_mode=none は使用できません。AnomalibのPostProcessorは検証集合から"
@@ -74,6 +82,9 @@ class ModelConfig:
     model_size: str | None = None
     max_epochs: int | None = None
     max_steps: int | None = None
+    # AnomalyDINO 専用。縦横比を保つか、背景除去（PCAマスク）を使うカテゴリ。
+    keep_aspect: bool | None = None
+    masking_categories: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +133,12 @@ def _expect_number(value: Any, where: str) -> float:
 def _model_config_from_dict(model_name: str, value: Any) -> ModelConfig:
     raw = _expect_mapping(value, f"models.{model_name}")
     is_efficient_ad = model_name == "efficient_ad"
-    allowed_fields = _MODEL_FIELDS if is_efficient_ad else _BASE_MODEL_FIELDS
+    if is_efficient_ad:
+        allowed_fields = _BASE_MODEL_FIELDS | _EFFICIENTAD_MODEL_FIELDS
+    elif model_name == "anomaly_dino":
+        allowed_fields = _ANOMALY_DINO_MODEL_FIELDS
+    else:
+        allowed_fields = _BASE_MODEL_FIELDS
     unknown = set(raw) - allowed_fields
     if unknown:
         joined = ", ".join(sorted(unknown))
@@ -207,6 +223,22 @@ def _model_config_from_dict(model_name: str, value: Any) -> ModelConfig:
                     "1以上を指定してください"
                 )
 
+    keep_aspect = raw.get("keep_aspect")
+    if keep_aspect is not None and not isinstance(keep_aspect, bool):
+        raise ProtocolError(f"models.{model_name}.keep_aspect には真偽値を指定してください")
+
+    masking_value = raw.get("masking_categories")
+    masking_categories: tuple[str, ...] | None = None
+    if masking_value is not None:
+        if not isinstance(masking_value, (list, tuple)):
+            raise ProtocolError(
+                f"models.{model_name}.masking_categories には文字列配列を指定してください"
+            )
+        masking_categories = tuple(
+            _expect_str(item, f"models.{model_name}.masking_categories[]")
+            for item in masking_value
+        )
+
     return ModelConfig(
         backbone=backbone,
         layers=layers,
@@ -215,6 +247,8 @@ def _model_config_from_dict(model_name: str, value: Any) -> ModelConfig:
         model_size=model_size,
         max_epochs=max_epochs,
         max_steps=max_steps,
+        keep_aspect=keep_aspect,
+        masking_categories=masking_categories,
     )
 
 
@@ -360,6 +394,10 @@ def _model_config_to_dict(model_config: ModelConfig) -> dict[str, Any]:
         result["max_epochs"] = model_config.max_epochs
     if model_config.max_steps is not None:
         result["max_steps"] = model_config.max_steps
+    if model_config.keep_aspect is not None:
+        result["keep_aspect"] = model_config.keep_aspect
+    if model_config.masking_categories is not None:
+        result["masking_categories"] = list(model_config.masking_categories)
     return result
 
 
