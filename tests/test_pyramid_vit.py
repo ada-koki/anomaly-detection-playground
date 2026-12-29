@@ -17,7 +17,7 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
     from timm.models.vision_transformer import VisionTransformer
 
     torch.manual_seed(0)
-    return VisionTransformer(
+    vit = VisionTransformer(
         img_size=img_size,
         patch_size=14,
         embed_dim=24,
@@ -26,7 +26,10 @@ def _tiny_vit(depth: int = 2, img_size: int = 448):
         num_classes=0,
         init_values=1.0,
         dynamic_img_size=True,
-    ).eval()
+    )
+    # 初期値のままだと、画像の違いが位置埋め込みに埋もれて欠陥を見分けられない。
+    vit.patch_embed.proj.weight.data *= 20
+    return vit.eval()
 
 
 @unittest.skipUnless(_has("torch", "timm"), "torch / timm が必要です")
@@ -198,17 +201,18 @@ class PyramidOpenvinoTest(unittest.TestCase):
 
         rng = np.random.default_rng(0)
 
-        def good():
-            return rng.integers(110, 130, (448, 448, 3), dtype=np.uint8)
-
+        # fit が画像を読む回数に結果が左右されないよう、先に作っておく。
+        *images, normal_image, broken = (
+            rng.integers(110, 130, (448, 448, 3), dtype=np.uint8) for _ in range(8)
+        )
+        good = [lambda image=image: image for image in images]
         detector = load_detector(Path(folder), "f32", bank_size=200, threads=2)
         with self.assertRaises(RuntimeError):
-            detector.predict(good())
+            detector.predict(normal_image)
         with self.assertRaises(ValueError):
-            detector.fit([good])
-        detector.fit([good] * 6)
-        normal, _ = detector.predict(good())
-        broken = good()
+            detector.fit(good[:1])
+        detector.fit(good)
+        normal, _ = detector.predict(normal_image)
         broken[200:280, 60:140] = (255, 0, 0)
         score, heat = detector.predict(broken)
         self.assertGreater(score, normal)
@@ -272,6 +276,43 @@ class PyramidOpenvinoTest(unittest.TestCase):
             for name, model in models.items():
                 ov.save_model(model, f"{folder}/{name}_f32.xml")
             self._check_detector(folder)
+
+    def test_top_means_follow_the_area(self) -> None:
+        import numpy as np
+
+        from adbench.pyramid_openvino import top_means
+
+        values = np.arange(100, dtype=np.float32).reshape(10, 10)
+        self.assertEqual(top_means(values, (0.001, 0.02, 0.1)).tolist(), [99, 98.5, 94.5])
+
+    def test_small_defects_raise_the_score_after_enough_good_images(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from adbench.pyramid_openvino import PyramidDetector
+
+        rng = np.random.default_rng(0)
+
+        def distances():
+            noise = rng.normal(size=(32, 32)).astype(np.float32)
+            return {"fine": noise, "global": np.zeros((32, 32), dtype=np.float32)}
+
+        def score(good_images, maps, areas=(0.001, 0.003, 0.01)):
+            fake = SimpleNamespace(
+                grids={"fine": (32, 32)}, fine_weight=0.5, score_area=areas, _search=True,
+                _good=[distances() for _ in range(good_images)], _usual={},
+                _to_map=lambda name, value: value, _distances=lambda image: maps,
+                _timed=lambda name, run: run(),
+            )
+            for name in ("_fuse", "_usual_scores"):
+                setattr(fake, name, getattr(PyramidDetector, name).__get__(fake))
+            return PyramidDetector.predict(fake, None)[0]
+
+        defect = distances()
+        defect["fine"][3, 3] = 9
+        self.assertGreater(score(20, defect), 2 * score(20, defect, (0.01,)))
+        self.assertEqual(score(3, defect), score(3, defect, (0.01,)))
 
     def test_focus_selection_follows_detail(self) -> None:
         from types import SimpleNamespace

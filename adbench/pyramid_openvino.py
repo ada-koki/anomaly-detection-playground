@@ -25,6 +25,8 @@ MAX_CANDIDATES = 40_000
 PRIOR_PATCHES = 20
 # 良品の登録で、1 つの窓を合計で何枚分計算するか。
 WINDOW_VIEWS = 40
+# 面積ごとの普段のスコアを測るのに要る、見本に使っていない良品の枚数。
+MIN_SCORE_IMAGES = 10
 CALIBRATION_GRID = (80, 80)
 
 
@@ -323,8 +325,10 @@ class PyramidDetector:
     Attributes:
         detail: 詳しく見る窓の数を、モデルを作ったときの何倍にするか。大きいほど
             見落としにくく、遅くなる。``FocusDetector`` だけで有効。
-        score_area: 画像スコアに使う、異常度が高い面積の割合。小さいほど小さな傷が
-            スコアに出やすく、ごみなどにも反応しやすい。
+        score_area: 画像スコアに使う、異常度が高い面積の割合。複数あれば、面積ごとに
+            良品の普段の値からの離れ具合を求め、最も大きいものを使う。小さい値だけに
+            するほど小さな傷がスコアに出やすく、ごみなどにも反応しやすい。良品が
+            50 枚に満たないと普段の値が不確かなので、最も大きい面積だけを使う。
         fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは縮小した
             画像の重みで、複数あれば等分する。
     """
@@ -334,7 +338,7 @@ class PyramidDetector:
     bank_size: int = 5000
     threads: int = 0
     detail: int = 1
-    score_area: float = 0.01
+    score_area: tuple[float, ...] = (0.001, 0.003, 0.01)
     fine_weight: float = 0.5
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
@@ -360,6 +364,8 @@ class PyramidDetector:
         }
         self._search: dict[str, Any] = {}
         self._stats: dict[str, Any] = {}
+        self._good: list[dict[str, Any]] = []
+        self._usual: dict[str, Any] = {}
 
     def _timed(self, name: str, function: Callable[[], Any]) -> Any:
         start = time.perf_counter()
@@ -436,6 +442,8 @@ class PyramidDetector:
         for name, parts in nearest.items():
             distance, index = (np.concatenate(part, axis=1) for part in zip(*parts, strict=True))
             self._stats[name] = usual_distance(distance, index, self.bank_size)
+        self._good = [self._distances(load()) for load in images[1::5]]
+        self._usual = {}
 
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
@@ -466,17 +474,36 @@ class PyramidDetector:
             raise RuntimeError("先に fit で良品を登録してください")
         distances = self._distances(image)
 
-        def fuse() -> tuple[float, Any]:
-            maps = {name: self._to_map(name, value) for name, value in distances.items()}
-            fine = maps.pop("fine")
-            size = self.grids["fine"][::-1]
-            shrunk = [cv2.resize(m, size, interpolation=cv2.INTER_LINEAR) for m in maps.values()]
-            weight = self.fine_weight
-            result = weight * fine + (1 - weight) * sum(shrunk) / len(shrunk)
-            top = max(1, int(result.size * self.score_area))
-            return float(np.partition(result.reshape(-1), -top)[-top:].mean()), result
+        def score() -> tuple[float, Any]:
+            result = self._fuse(distances)
+            areas = tuple(sorted(self.score_area))
+            if len(self._good) < MIN_SCORE_IMAGES:
+                return float(top_means(result, areas[-1:])[0]), result
+            mean, std = self._usual_scores(self.fine_weight, areas)
+            return float(((top_means(result, areas) - mean) / std).max()), result
 
-        return self._timed("fuse", fuse)
+        return self._timed("fuse", score)
+
+    def _fuse(self, distances: dict[str, Any]) -> Any:
+        """縮尺ごとの異常マップを、元の大きさの格子にそろえて平均する。"""
+        import cv2
+
+        maps = {name: self._to_map(name, value) for name, value in distances.items()}
+        fine = maps.pop("fine")
+        size = self.grids["fine"][::-1]
+        shrunk = [cv2.resize(part, size, interpolation=cv2.INTER_LINEAR) for part in maps.values()]
+        weight = self.fine_weight
+        return weight * fine + (1 - weight) * sum(shrunk) / len(shrunk)
+
+    def _usual_scores(self, weight: float, areas: tuple[float, ...]) -> tuple[Any, Any]:
+        """見本に使っていない良品のスコアの平均と標準偏差を、面積ごとに返す。"""
+        import numpy as np
+
+        if self._usual.get("key") != (weight, areas):
+            scores = np.stack([top_means(self._fuse(good), areas) for good in self._good])
+            value = (scores.mean(axis=0), scores.std(axis=0) + 1e-6)
+            self._usual = {"key": (weight, areas), "value": value}
+        return self._usual["value"]
 
     def _to_map(self, name: str, score: Any) -> Any:
         return score.reshape(self.grids[name])
@@ -646,6 +673,16 @@ class FocusDetector(PyramidDetector):
             "scout": look,
             "global": self._score("global", whole),
         }
+
+
+def top_means(anomaly_map: Any, areas: Sequence[float]) -> Any:
+    """異常度の高い順に ``areas`` の割合だけ取り、それぞれの平均を返す。"""
+    import numpy as np
+
+    values = anomaly_map.reshape(-1)
+    counts = [max(1, int(values.size * area)) for area in areas]
+    top = np.sort(np.partition(values, -max(counts))[-max(counts) :])
+    return np.array([top[-count:].mean() for count in counts])
 
 
 def window_passes(windows: int, chosen: int, rng: Any) -> list[Any]:

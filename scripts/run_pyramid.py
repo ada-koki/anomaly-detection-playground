@@ -58,8 +58,8 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--bank-size", type=int, default=5000)
         command.add_argument("--detail", type=int, default=1,
                              help="詳しく見る窓の数を何倍にするか。大きいほど細かい傷に強く、遅い")
-        command.add_argument("--score-area", type=float, default=0.01,
-                             help="スコアに使う面積の割合。小さいほど小さな傷に敏感")
+        command.add_argument("--score-area", type=float, nargs="+", default=[0.001, 0.003, 0.01],
+                             help="スコアに使う面積の割合（複数可）。小さいほど小さな傷に敏感")
         command.add_argument("--fine-weight", type=float,
                              help="細かく見た結果の重み（0〜1）。省くとモデルの既定値")
     return parser
