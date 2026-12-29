@@ -111,12 +111,12 @@ class PyramidVitTest(unittest.TestCase):
         self.assertLess(abs(from_windows(actual, *grid) - expected).max(), 1e-5)
         self.assertLess(abs(to_windows(expected) - actual).max(), 1e-5)
 
-    def test_scout_keeps_the_reduction_ratio(self) -> None:
+    def test_scout_size_is_between_the_fine_and_whole_images(self) -> None:
         from adbench.pyramid_staged import scout_grid
 
-        self.assertEqual(scout_grid((80, 80)), (32, 32))
+        self.assertEqual(scout_grid((80, 80)), (48, 48))
         self.assertEqual(scout_grid((144, 192)), (64, 80))
-        self.assertEqual(scout_grid((288, 224)), (112, 96))
+        self.assertEqual(scout_grid((288, 224)), (96, 80))
 
     def test_staged_model_keeps_the_order_of_chosen_windows(self) -> None:
         from adbench.pyramid_staged import window_order
@@ -256,21 +256,15 @@ class PyramidOpenvinoTest(unittest.TestCase):
         import torch
 
         from adbench.pyramid_openvino import _convert, _to_openvino
-        from adbench.pyramid_staged import (
-            ScoutStage,
-            build_focus_vit,
-            build_staged_vit,
-            window_order,
-        )
+        from adbench.pyramid_staged import build_focus_vit, window_order
         from adbench.pyramid_vit import build_pyramid_vit
 
         grid = (32, 32)
-        early, _ = build_staged_vit(_tiny_vit(3), grid, split=1, out_blocks=(1, 2))
         order = [torch.from_numpy(part) for part in window_order([0], 4)]
         focus = build_focus_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
         whole = build_pyramid_vit(_tiny_vit(3), grid, out_blocks=(1, 2))
         models = {
-            "scout": _to_openvino(ScoutStage(early), grid),
+            "scout": _to_openvino(whole, grid),
             "focus": _convert(focus, (torch.rand(1, 3, 448, 448), *order)),
             "global": _to_openvino(whole, grid),
         }

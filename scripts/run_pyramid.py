@@ -30,11 +30,12 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="OpenVINO モデル（float32 / int8）を作る")
     export.add_argument("--grid", type=int, nargs=2, required=True, metavar=("H", "W"),
                         help="パッチ格子（16 の倍数）。画素数は 14 倍")
-    export.add_argument("--keep", type=float, default=0.2,
+    export.add_argument("--keep", type=float, default=0.1,
                         help="詳しく計算する窓の割合。1 なら全窓")
     export.add_argument("--no-scout", action="store_true",
                         help="縮小画像を使わず、元の大きさの前半ブロックで窓を選ぶ")
-    export.add_argument("--split", type=int, default=4, help="窓を選ぶ前に全窓で計算するブロック数")
+    export.add_argument("--split", type=int, default=4, 
+                        help="--no-scout のとき、窓を選ぶ前に全窓で計算するブロック数")
     export.add_argument("--calibration", required=True, help="校正用の良品画像の glob")
     export.add_argument("--calibration-count", type=int, default=30)
     evaluate = commands.add_parser("eval", help="MVTec 形式のカテゴリで精度を測る")
@@ -59,8 +60,8 @@ def _parser() -> argparse.ArgumentParser:
                              help="詳しく見る窓の数を何倍にするか。大きいほど細かい傷に強く、遅い")
         command.add_argument("--score-area", type=float, default=0.01,
                              help="スコアに使う面積の割合。小さいほど小さな傷に敏感")
-        command.add_argument("--fine-weight", type=float, default=0.5,
-                             help="細かく見た結果の重み（0〜1）")
+        command.add_argument("--fine-weight", type=float,
+                             help="細かく見た結果の重み（0〜1）。省くとモデルの既定値")
     return parser
 
 
@@ -68,7 +69,7 @@ TUNING = ("detail", "score_area", "fine_weight")
 
 
 def _tuning(args: argparse.Namespace) -> dict:
-    return {name: getattr(args, name) for name in TUNING}
+    return {name: getattr(args, name) for name in TUNING if getattr(args, name) is not None}
 
 
 def _evaluate(args: argparse.Namespace) -> dict:
