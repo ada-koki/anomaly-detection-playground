@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
+from .product_region import ProductRegion
+
 PATCH = 14
 GLOBAL_GRID = (32, 32)
 OUT_BLOCKS = (9, 11)
@@ -31,6 +33,8 @@ PRIOR_PATCHES = 20
 # 良品の登録で、1 つの窓を合計で何枚分計算するか。
 WINDOW_VIEWS = 40
 CALIBRATION_GRID = (80, 80)
+# 背景の色を調べるのに使う良品の枚数。
+REGION_IMAGES = 30
 
 
 def _convert(module: Any, inputs: tuple[Any, ...]) -> Any:
@@ -368,6 +372,8 @@ class PyramidDetector:
             反応しやすい。
         fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは縮小した
             画像の重みで、複数あれば等分する。
+        product_only: 背景のごみや傷を数えないように、製品の領域だけで採点する。背景を
+            見分けられない品種では、登録のときに自動で無効になる。
     """
 
     model_dir: Path
@@ -377,6 +383,7 @@ class PyramidDetector:
     detail: int = 1
     score_area: tuple[float, ...] = (0.003, 0.01)
     fine_weight: float = 0.5
+    product_only: bool = True
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
 
@@ -401,6 +408,8 @@ class PyramidDetector:
                 self.grids = {"fine": self._fine_grid(model), "global": GLOBAL_GRID}
         self._search: dict[str, Any] = {}
         self._stats: dict[str, Any] = {}
+        self.region: ProductRegion | None = None
+        self._product: Any = None
 
     def _fine_grid(self, model: Any) -> tuple[int, int]:
         shape = model.inputs[0].shape
@@ -457,6 +466,8 @@ class PyramidDetector:
 
         if len(images) < 2:
             raise ValueError("良品画像は2枚以上必要です")
+        step = math.ceil(len(images) / REGION_IMAGES)
+        self.region = ProductRegion.fit([load() for load in images[::step]])
         rng = np.random.default_rng(0)
         held_out = len(images[1::5])
         candidates: dict[str, list[Any]] = {}
@@ -506,13 +517,27 @@ class PyramidDetector:
         """``(画像スコア, パッチ格子の異常マップ)`` を返す。"""
         if not self._search:
             raise RuntimeError("先に fit で良品を登録してください")
+        self._product = None
+        if self.product_only and self.region is not None:
+            self._product = self._timed("region", lambda: self.region.mask(image))
         distances = self._distances(image)
 
         def score() -> tuple[float, Any]:
-            result = self._fuse(distances)
+            result = self._inside(self._fuse(distances))
             return float(top_means(result, self.score_area).mean()), result
 
         return self._timed("fuse", score)
+
+    def _inside(self, anomaly_map: Any) -> Any:
+        """背景の異常度を、画像の中で最も低い値にする。"""
+        import cv2
+        import numpy as np
+
+        if self._product is None:
+            return anomaly_map
+        size = anomaly_map.shape[::-1]
+        inside = cv2.resize(self._product, size, interpolation=cv2.INTER_NEAREST) > 0
+        return np.where(inside, anomaly_map, anomaly_map.min())
 
     def _fuse(self, distances: dict[str, Any]) -> Any:
         """縮尺ごとの異常マップを、元の大きさの格子にそろえて平均する。"""
@@ -722,11 +747,12 @@ class FocusDetector(PyramidDetector):
         whole = self._timed("global", lambda: self._models["global"](inputs["global"])[0])
         whole = self._score("global", whole).reshape(self.grids["global"])
         if "scout" in self.parts:
-            look = self._refine("scout", inputs["scout"], whole)
+            look = self._refine("scout", inputs["scout"], self._inside(whole))
         else:
             look = self._timed("scout", lambda: self._models["scout"](inputs["scout"])[0])
             look = self._score("scout", look).reshape(self.grids["scout"])
-        return {"fine": self._refine("focus", inputs["fine"], look), "scout": look, "global": whole}
+        fine = self._refine("focus", inputs["fine"], self._inside(look))
+        return {"fine": fine, "scout": look, "global": whole}
 
 
 def top_means(anomaly_map: Any, areas: Sequence[float]) -> Any:

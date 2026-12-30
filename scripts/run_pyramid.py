@@ -66,10 +66,12 @@ def _parser() -> argparse.ArgumentParser:
                              help="スコアに使う面積の割合（複数可）。小さいほど小さな傷に敏感")
         command.add_argument("--fine-weight", type=float,
                              help="細かく見た結果の重み（0〜1）。省くとモデルの既定値")
+        command.add_argument("--product-only", action=argparse.BooleanOptionalAction, default=True,
+                             help="製品の領域だけで採点する（背景を見分けられる品種だけ）")
     return parser
 
 
-TUNING = ("detail", "score_area", "fine_weight")
+TUNING = ("detail", "score_area", "fine_weight", "product_only")
 
 
 def _tuning(args: argparse.Namespace) -> dict:
