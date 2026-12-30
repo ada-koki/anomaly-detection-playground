@@ -4,8 +4,8 @@
 
 - 高解像度の特徴だけでは大域的な異常（部品の入れ違いなど）に弱くなるため、
   448px に縮小した全体画像の特徴（通常の Attention）を必ず併用する。
-- ブロックごと（全体画像は 10・12、縮小画像と元の大きさは 4・8・12。1 始まり）の
-  距離を、良品で標準化してから平均する。
+- ブロックごと（全体画像は 10・12、縮小画像は 4・8・12。1 始まり）の距離を、良品で
+  標準化してから平均する。元の大きさは細かい傷だけを受け持つので、4 ブロックで終える。
 - 良品のメモリバンクは k-center で代表点に絞る。
 """
 
@@ -23,7 +23,8 @@ from typing import Any, ClassVar
 PATCH = 14
 GLOBAL_GRID = (32, 32)
 OUT_BLOCKS = (9, 11)
-FOCUS_BLOCKS = (3, 7, 11)
+SCOUT_BLOCKS = (3, 7, 11)
+FOCUS_BLOCKS = (3,)
 GRID_INFO = ["pyramid", "grid"]
 MAX_CANDIDATES = 40_000
 PRIOR_PATCHES = 20
@@ -251,7 +252,7 @@ def export_models(
         else:
             look, look_large = (
                 _to_openvino(
-                    build_pyramid_vit(vit(dynamic_img_size=True), size, out_blocks=FOCUS_BLOCKS),
+                    build_pyramid_vit(vit(dynamic_img_size=True), size, out_blocks=SCOUT_BLOCKS),
                     size,
                 )
                 for size in sizes
