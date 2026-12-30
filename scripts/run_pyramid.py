@@ -68,10 +68,12 @@ def _parser() -> argparse.ArgumentParser:
                              help="細かく見た結果の重み（0〜1）。省くとモデルの既定値")
         command.add_argument("--product-only", action=argparse.BooleanOptionalAction, default=True,
                              help="製品の領域だけで採点する（背景を見分けられる品種だけ）")
+        command.add_argument("--vary-goods", action=argparse.BooleanOptionalAction, default=False,
+                             help="登録する良品の半分に、照明や位置の変化を加える")
     return parser
 
 
-TUNING = ("detail", "score_area", "fine_weight", "product_only")
+TUNING = ("detail", "score_area", "fine_weight", "product_only", "vary_goods")
 
 
 def _tuning(args: argparse.Namespace) -> dict:
