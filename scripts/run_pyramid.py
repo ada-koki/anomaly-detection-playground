@@ -50,6 +50,9 @@ def _parser() -> argparse.ArgumentParser:
                           help="登録に使う良品の枚数（乱数 0 で選ぶ）。0 なら全部")
     evaluate.add_argument("--align-band", type=float, default=0,
                           help="細長い部品の向きをそろえ、中央のこの割合の高さだけを検査する（0 なら無効）")
+    evaluate.add_argument("--product-masks", type=Path,
+                          help="製品の範囲を白く塗ったマスクのフォルダ（train/good の画像と同じ名前の PNG、"
+                               "5 枚が目安）。背景を色で見分けられない品種だけで使う")
     evaluate.add_argument("--map-size", type=int, default=448)
     bench = commands.add_parser("bench", help="1枚あたりの処理時間を測る")
     bench.add_argument("--image", type=Path, required=True, help="入力サイズへ拡大して使う")
@@ -102,7 +105,19 @@ def _evaluate(args: argparse.Namespace) -> dict:
         def load(path: Path):
             return cv2.imread(str(path))
 
-    detector.fit([lambda path=path: load(path) for path in train])
+    marked = []
+    if args.product_masks:
+        if args.align_band:
+            raise SystemExit("--product-masks と --align-band は同時に使えません")
+        for path in sorted(args.product_masks.glob("*.png")):
+            image = cv2.imread(str(root / "train" / "good" / path.name))
+            mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if image is None or mask is None:
+                raise SystemExit(f"良品の画像かマスクを読めません: {path.name}")
+            marked.append((image, mask))
+        if not marked:
+            raise SystemExit("--product-masks のフォルダに PNG がありません")
+    detector.fit([lambda path=path: load(path) for path in train], marked=marked)
     fit_seconds = time.perf_counter() - start
 
     size = args.map_size
@@ -139,6 +154,7 @@ def _evaluate(args: argparse.Namespace) -> dict:
         "models": args.models.name,
         "bank_size": args.bank_size,
         **_tuning(args),
+        "product_region": type(detector.region).__name__ if detector.region else None,
         "train_images": len(train),
         "test_images": len(labels),
         "image_AUROC": binary_auroc_from_values(scores, labels),

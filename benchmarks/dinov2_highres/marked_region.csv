@@ -1,0 +1,15 @@
+category,background,seed,condition,image_AUROC,missed_at_zero_false_alarm,missed_at_5pct_false_alarm
+candle,wood_with_dirt,0,whole_image,0.861,46,41
+candle,wood_with_dirt,0,marked_region,0.985,9,2
+candle,wood_with_dirt,1,whole_image,0.847,50,44
+candle,wood_with_dirt,1,marked_region,0.981,10,5
+chewinggum,wood_with_dirt,0,whole_image,0.975,13,8
+chewinggum,wood_with_dirt,0,marked_region,1.000,0,0
+cashew,wood_with_dirt,0,whole_image,0.816,46,44
+cashew,wood_with_dirt,0,marked_region,0.958,50,5
+cashew,wood_with_dirt,1,whole_image,0.819,49,40
+cashew,wood_with_dirt,1,marked_region,0.958,51,5
+candle,wood,0,whole_image,0.976,20,4
+candle,wood,0,marked_region,0.982,10,3
+cashew,wood,0,whole_image,0.955,49,4
+cashew,wood,0,marked_region,0.961,45,4

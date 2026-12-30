@@ -253,6 +253,7 @@ class PyramidOpenvinoTest(unittest.TestCase):
     def _check_detector(self, folder: str) -> None:
         import numpy as np
 
+        from adbench.product_region import MarkedRegion
         from adbench.pyramid_openvino import load_detector
 
         rng = np.random.default_rng(0)
@@ -275,6 +276,22 @@ class PyramidOpenvinoTest(unittest.TestCase):
         row, col = divmod(int(heat.argmax()), heat.shape[1])
         self.assertTrue(200 // 14 - 1 <= row <= 280 // 14 + 1)
         self.assertTrue(60 // 14 - 1 <= col <= 140 // 14 + 1)
+
+        # 背景を色で見分けられない画像でも、範囲を付けた良品があれば製品だけを採点する。
+        self.assertIsNone(detector.region)
+        mask = np.zeros((448, 448), np.uint8)
+        mask[:, 224:] = 255
+        marked = [image.copy() for image in images[:3]]
+        for image in marked:
+            image[:, 224:] = 255 - image[:, 224:] // 4
+        detector.fit([lambda image=image: image for image in marked], marked=[(i, mask) for i in marked])
+        self.assertIsInstance(detector.region, MarkedRegion)
+        _, heat = detector.predict(marked[0])
+        self.assertTrue((heat[:, :12] == heat.min()).all(), "背景は採点しない")
+        self.assertGreater(len(np.unique(heat[:, 18:])), 100, "製品は採点する")
+        detector.product_only = False
+        _, heat = detector.predict(marked[0])
+        self.assertGreater(len(np.unique(heat[:, :12])), 100, "無効にすると全体を採点する")
 
     def test_full_detector_finds_an_obvious_defect(self) -> None:
         import openvino as ov

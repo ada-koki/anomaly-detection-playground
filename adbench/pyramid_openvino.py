@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
-from .product_region import ProductRegion
+from .product_region import MarkedRegion, ProductRegion
 
 PATCH = 14
 GLOBAL_GRID = (32, 32)
@@ -373,7 +373,8 @@ class PyramidDetector:
         fine_weight: 元の大きさで見た異常度の重み（0〜1）。残りは縮小した
             画像の重みで、複数あれば等分する。
         product_only: 背景のごみや傷を数えないように、製品の領域だけで採点する。背景を
-            見分けられない品種では、登録のときに自動で無効になる。
+            見分けられない品種では、登録のときに自動で無効になる。``fit`` に ``marked`` を
+            渡すと、その品種でも使える。
     """
 
     model_dir: Path
@@ -408,7 +409,8 @@ class PyramidDetector:
                 self.grids = {"fine": self._fine_grid(model), "global": GLOBAL_GRID}
         self._search: dict[str, Any] = {}
         self._stats: dict[str, Any] = {}
-        self.region: ProductRegion | None = None
+        self.region: ProductRegion | MarkedRegion | None = None
+        self._aspect = 1.0
         self._product: Any = None
 
     def _fine_grid(self, model: Any) -> tuple[int, int]:
@@ -455,12 +457,19 @@ class PyramidDetector:
         model = ov.Model([distance, op.squeeze(best.output(1), axis)], [query])
         return self._core.compile_model(model, "CPU", self._config)
 
-    def fit(self, images: Sequence[Callable[[], Any]], per_image: int = 1000) -> None:
+    def fit(
+        self,
+        images: Sequence[Callable[[], Any]],
+        per_image: int = 1000,
+        marked: Sequence[tuple[Any, Any]] = (),
+    ) -> None:
         """良品画像から見本を作る。5枚に1枚は見本に使わず、普段の距離を測るために使う。
 
         Args:
             images: 呼ぶと BGR uint8 画像を返す関数の列（2枚以上）。
             per_image: 1画像・1ブロックから候補に取るパッチ数。
+            marked: 良品の BGR uint8 画像と、製品の範囲が 0 以外のマスクの組（5 組が目安）。
+                画像の縁の色で背景を見分けられない品種だけで使う。
         """
         import numpy as np
 
@@ -468,6 +477,10 @@ class PyramidDetector:
             raise ValueError("良品画像は2枚以上必要です")
         step = math.ceil(len(images) / REGION_IMAGES)
         self.region = ProductRegion.fit([load() for load in images[::step]])
+        if self.region is None and marked:
+            self.region = MarkedRegion.fit(
+                [self._global_features(image) for image, _ in marked], [mask for _, mask in marked]
+            )
         rng = np.random.default_rng(0)
         held_out = len(images[1::5])
         candidates: dict[str, list[Any]] = {}
@@ -493,6 +506,9 @@ class PyramidDetector:
             distance, index = (np.concatenate(part, axis=1) for part in zip(*parts, strict=True))
             self._stats[name] = usual_distance(distance, index, self.bank_size)
 
+    def _global_features(self, image: Any) -> Any:
+        return self._models["global"](preprocess(image, self.grids["global"]))[0].copy()
+
     def _query_patches(self, name: str) -> int:
         return self.grids[name][0] * self.grids[name][1]
 
@@ -502,6 +518,10 @@ class PyramidDetector:
     def _score(self, name: str, features: Any) -> Any:
         """各パッチが普段の良品からどれだけ離れているかを、ブロック間で平均して返す。"""
         import numpy as np
+
+        if name == "global" and self.product_only and isinstance(self.region, MarkedRegion):
+            # 全体画像の特徴はここで初めてそろう。元の大きさで見る窓を選ぶ前に領域を決める。
+            self._product = self._timed("region", lambda: self.region.mask(features, self._aspect))
 
         def run() -> Any:
             distance, index = self._search[name](features).values()
@@ -518,7 +538,8 @@ class PyramidDetector:
         if not self._search:
             raise RuntimeError("先に fit で良品を登録してください")
         self._product = None
-        if self.product_only and self.region is not None:
+        self._aspect = image.shape[1] / image.shape[0]
+        if self.product_only and isinstance(self.region, ProductRegion):
             self._product = self._timed("region", lambda: self.region.mask(image))
         distances = self._distances(image)
 
