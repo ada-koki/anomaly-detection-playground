@@ -207,6 +207,7 @@ def main() -> int:
     if args.command == "export":
         import cv2
 
+        from adbench.aligned_openvino import export_tile_model
         from adbench.pyramid_openvino import export_models
 
         paths = sorted(glob.glob(args.calibration))
@@ -223,6 +224,8 @@ def main() -> int:
             cell=args.cell,
             scout_keep=args.scout_keep,
         )
+        # 位置をそろえた製品向けの方式（load_detector の for_aligned=True）でも使えるようにする。
+        export_tile_model(args.models, [cv2.imread(path) for path in chosen])
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)
     print(json.dumps(result, ensure_ascii=False))
