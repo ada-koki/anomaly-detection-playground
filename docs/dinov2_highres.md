@@ -4,6 +4,8 @@ DINOv2 ViT-S/14（コード・重みとも Apache-2.0）のパッチ特徴を良
 GPU のない PC で 5M・12M 画素の画像に使うための実装です。結果は
 [検証記録](verification/dinov2_highres.md) にまとめています。
 
+撮影した位置と向きがそろい、模様の位置が毎回同じ製品には、[同じ場所とだけ比べる方式](aligned_inspection.md)もあります。
+
 ## しくみ
 
 1. **3 段階 Attention**（`adbench/pyramid_vit.py`）: 各パッチは、自分の窓（16×16 パッチ）は 1 つずつ、

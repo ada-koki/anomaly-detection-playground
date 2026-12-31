@@ -22,6 +22,7 @@ from .pyramid_openvino import PATCH, _convert, _quantize, preprocess
 
 TILE = 32
 BLOCK = 4
+STREAMS = 2
 MODEL_NAME = "tile"
 
 
@@ -149,7 +150,11 @@ class AlignedDetector:
         weights = "int8" if self.precision == "int8" else "f32"
         path = Path(self.model_dir) / f"{MODEL_NAME}_{weights}.xml"
         model = self._core.read_model(path)
-        self._model = self._core.compile_model(model, "CPU", self._config)
+        # マスを 2 つずつ並べて計算すると、1 つずつより速い。
+        parallel = {"PERFORMANCE_HINT": "THROUGHPUT", "NUM_STREAMS": STREAMS}
+        compiled = self._core.compile_model(model, "CPU", self._config | parallel)
+        self._dim = compiled.output(0).shape[-1]
+        self._tiles = ov.AsyncInferQueue(compiled, STREAMS)
         self._search: Any = None
 
     def _grid_for(self, image: Any) -> tuple[int, int]:
@@ -167,15 +172,19 @@ class AlignedDetector:
         pixels = preprocess(image, self.grid)
         self.timings["preprocess"] = time.perf_counter() - start
         start = time.perf_counter()
-        result = None
+        result = np.empty((rows, cols, self._dim), np.float32)
+
+        def store(request: Any, place: tuple[slice, slice]) -> None:
+            result[place] = request.get_output_tensor(0).data.reshape(TILE, TILE, -1)
+
+        self._tiles.set_callback(store)
+        side = TILE * PATCH
         for row in range(0, rows, TILE):
             for col in range(0, cols, TILE):
-                top, left, side = row * PATCH, col * PATCH, TILE * PATCH
+                top, left = row * PATCH, col * PATCH
                 tile = np.ascontiguousarray(pixels[:, :, top : top + side, left : left + side])
-                part = self._model(tile)[0]
-                if result is None:
-                    result = np.empty((rows, cols, part.shape[-1]), np.float32)
-                result[row : row + TILE, col : col + TILE] = part.reshape(TILE, TILE, -1)
+                self._tiles.start_async(tile, (slice(row, row + TILE), slice(col, col + TILE)))
+        self._tiles.wait_all()
         self.timings["features"] = time.perf_counter() - start
         return result
 
