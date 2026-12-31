@@ -101,6 +101,15 @@ class AlignedDetectorTest(unittest.TestCase):
         # 登録した良品は、自分自身と比べるので必ず上限を下回る。
         self.assertLess(self.detector.predict(self.good(0))[1].max(), 0)
 
+    def test_one_option_switches_the_method(self) -> None:
+        from adbench.aligned_openvino import AlignedDetector
+        from adbench.pyramid_openvino import load_detector
+
+        detector = load_detector(Path(self.folder.name), aligned=True, zoom=1.0)
+        self.assertIsInstance(detector, AlignedDetector)
+        detector.fit([lambda i=i: self.good(i) for i in range(3)])
+        self.assertEqual(detector.predict(self.good(9))[1].shape, (32, 64))
+
     def test_other_size_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self.detector.predict(self.base[:, :800])

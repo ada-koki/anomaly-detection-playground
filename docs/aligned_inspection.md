@@ -35,17 +35,22 @@ python scripts/run_aligned.py export \
 python scripts/run_aligned.py eval --models artifacts/aligned --data roi/board --mask roi/board/mask.png
 ```
 
-Python から使う場合:
+Python からは、`load_detector` の `aligned` だけで切り替えられます。既定は `False`（通常の構成）です。
 
 ```python
 from pathlib import Path
-from adbench.aligned_openvino import AlignedDetector
+from adbench.pyramid_openvino import load_detector
 
-detector = AlignedDetector(Path("artifacts/aligned"), mask=mask)
+detector = load_detector(Path("artifacts/g144x192"), aligned=True)
 detector.fit([lambda p=p: cv2.imread(str(p)) for p in good_paths])
 score, heatmap = detector.predict(cv2.imread("sample.png"))
 ```
 
+`scripts/run_pyramid.py export` は、両方の方式のモデルを同じフォルダに作ります。以前に作ったフォルダには、
+上の `run_aligned.py export` で `--models` に同じフォルダを指定すると追加できます。
+検査する範囲を絞るときは、`aligned=True` と一緒に `mask=mask` も渡します。
+
+方式を変えると、スコアの大きさも変わります。登録し直して、しきい値も決め直してください。
 合否のしきい値は、登録に使っていない良品のスコアから決めてください。
 
 ## 調節用のパラメータ
