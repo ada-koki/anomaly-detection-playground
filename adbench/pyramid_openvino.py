@@ -17,10 +17,12 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
 from .product_region import ProductRegion
+from .variation import Variation, vary
 
 PATCH = 14
 GLOBAL_GRID = (32, 32)
@@ -334,6 +336,12 @@ def k_center(features: Any, count: int, seed: int = 0) -> Any:
     return features[chosen]
 
 
+def _varied(load: Callable[[], Any], seed: int, variation: Variation) -> Any:
+    import numpy as np
+
+    return vary(load(), np.random.default_rng(seed), variation)
+
+
 def usual_distance(distance: Any, index: Any, bank_size: int) -> tuple[Any, Any]:
     """見本 1 点ごとに、良品のパッチが普段どれだけ離れているか（平均, 標準偏差）を求める。
 
@@ -374,6 +382,9 @@ class PyramidDetector:
             画像の重みで、複数あれば等分する。
         product_only: 背景のごみや傷を数えないように、製品の領域だけで採点する。背景を
             見分けられない品種では、登録のときに自動で無効になる。
+        vary_goods: 登録する良品の一部（既定は半分）に、照明や位置の無作為な変化を加える。検査のときの
+            照明や置き方が変わっても、良品を不良と間違えにくくする。変えたら登録し直す。
+        variation: vary_goods で加える変化の範囲・確率と、対象の良品の割合。
     """
 
     model_dir: Path
@@ -384,6 +395,8 @@ class PyramidDetector:
     score_area: tuple[float, ...] = (0.003, 0.01)
     fine_weight: float = 0.5
     product_only: bool = True
+    vary_goods: bool = False
+    variation: Variation = Variation()
     timings: dict[str, float] = field(default_factory=dict)
     model_names: ClassVar[tuple[str, ...]] = ("fine", "global")
 
@@ -468,6 +481,14 @@ class PyramidDetector:
             raise ValueError("良品画像は2枚以上必要です")
         step = math.ceil(len(images) / REGION_IMAGES)
         self.region = ProductRegion.fit([load() for load in images[::step]])
+        if self.vary_goods:
+            # 5 枚ずつの組で選ぶ。普段の距離を測る良品（5 枚に 1 枚）も同じ割合で変わる。
+            images = [
+                partial(_varied, load, number, self.variation)
+                if self.variation.applies_to(number)
+                else load
+                for number, load in enumerate(images)
+            ]
         rng = np.random.default_rng(0)
         held_out = len(images[1::5])
         candidates: dict[str, list[Any]] = {}
