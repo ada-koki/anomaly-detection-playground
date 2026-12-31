@@ -105,7 +105,7 @@ class AlignedDetectorTest(unittest.TestCase):
         from adbench.aligned_openvino import AlignedDetector
         from adbench.pyramid_openvino import load_detector
 
-        detector = load_detector(Path(self.folder.name), aligned=True, zoom=1.0)
+        detector = load_detector(Path(self.folder.name), for_aligned=True, zoom=1.0)
         self.assertIsInstance(detector, AlignedDetector)
         detector.fit([lambda i=i: self.good(i) for i in range(3)])
         self.assertEqual(detector.predict(self.good(9))[1].shape, (32, 64))

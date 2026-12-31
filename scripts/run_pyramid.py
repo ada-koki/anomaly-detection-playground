@@ -222,7 +222,7 @@ def main() -> int:
             cell=args.cell,
             scout_keep=args.scout_keep,
         )
-        # 位置をそろえた製品向けの方式（load_detector の aligned=True）でも使えるようにする。
+        # 位置をそろえた製品向けの方式（load_detector の for_aligned=True）でも使えるようにする。
         export_tile_model(args.models, [cv2.imread(path) for path in chosen])
         return 0
     result = _evaluate(args) if args.command == "eval" else _bench(args)

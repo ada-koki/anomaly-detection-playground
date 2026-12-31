@@ -790,14 +790,14 @@ def from_windows(values: Any, rows: int, cols: int, window: int = 16, cell: int 
     return parts.transpose(0, 2, 4, 1, 3, 5).reshape(rows, cols)
 
 
-def load_detector(model_dir: Path, *args: Any, aligned: bool = False, **kwargs: Any) -> Any:
+def load_detector(model_dir: Path, *args: Any, for_aligned: bool = False, **kwargs: Any) -> Any:
     """フォルダにあるモデルに合わせて検知器を作る。
 
-    ``aligned=True`` にすると、良品の同じ場所とだけ比べる ``AlignedDetector`` を返す。
+    ``for_aligned=True`` にすると、良品の同じ場所とだけ比べる ``AlignedDetector`` を返す。
     位置をそろえた、模様の位置が毎回同じ製品だけで使う。``fit`` と ``predict`` の呼び方は同じ。
     """
     folder = Path(model_dir)
-    if aligned:
+    if for_aligned:
         from .aligned_openvino import AlignedDetector
 
         return AlignedDetector(folder, *args, **kwargs)
